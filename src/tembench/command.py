@@ -19,11 +19,18 @@ WINDOWS = os.name == "nt"
 
 def split_command(cmd: str) -> str | list[str]:
     """Return the command in the form `subprocess.Popen` expects on this OS."""
+    if "\0" in cmd:
+        raise ValueError("command contains a NUL character")
     if WINDOWS:
         # Popen accepts the raw command line on Windows and hands it to
         # CreateProcess, which applies the platform's own quoting rules.
+        if not cmd.strip() or cmd.split(maxsplit=1)[0] == '""':
+            raise ValueError("empty command or executable name")
         return cmd
-    return shlex.split(cmd)
+    argv = shlex.split(cmd)
+    if not argv or not argv[0].strip():
+        raise ValueError("empty command or executable name")
+    return argv
 
 
 def quote_argument(value: str) -> str:

@@ -11,6 +11,7 @@ same name, so a config can still sweep over e.g. several interpreters.
 
 from __future__ import annotations
 
+import string
 import sys
 from typing import Any, Dict
 
@@ -23,6 +24,25 @@ def builtin_placeholders() -> Dict[str, Any]:
 
 
 BUILTIN_PLACEHOLDER_NAMES = frozenset(builtin_placeholders())
+
+
+def template_fields(template: str) -> set[str]:
+    """Names used in a command, including width or precision in format specs."""
+    fields: set[str] = set()
+    formatter = string.Formatter()
+    parts = list(formatter.parse(template))
+    # Python permits one level of nested fields, e.g. {n:0{width}d}.
+    nested = [part for _, _, spec, _ in parts if spec for part in formatter.parse(spec)]
+    for _, name, _, conversion in parts + nested:
+        if conversion:
+            # Conversions run before __format__, bypassing argument quoting
+            # and handing the program the repr of a _TemplateValue wrapper.
+            raise ValueError(f"unsupported conversion !{conversion}; use a format spec or :raw")
+        if name:
+            root = name.split(".", 1)[0].split("[", 1)[0]
+            if root and not root.isdigit():
+                fields.add(root)
+    return fields
 
 
 class _TemplateValue:

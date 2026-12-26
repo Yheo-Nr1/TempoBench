@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-import string
+import math
 from dataclasses import dataclass, field
 from itertools import product
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
+from yaml.nodes import MappingNode
 
-from .placeholders import BUILTIN_PLACEHOLDER_NAMES, format_cmd
+from .command import split_command
+from .placeholders import BUILTIN_PLACEHOLDER_NAMES, format_cmd, template_fields
 
 #: How the per-trial duration used for summaries and complexity fitting is chosen.
 #:
@@ -49,16 +51,21 @@ class Config:
     pin_cpu: Optional[int] = None
 
 
-def _template_fields(template: str) -> set[str]:
-    """Extract named format placeholders from a command template."""
-    fields: set[str] = set()
-    for _, field_name, _, _ in string.Formatter().parse(template):
-        if not field_name:
-            continue
-        root = field_name.split(".", 1)[0].split("[", 1)[0]
-        if root and not root.isdigit():
-            fields.add(root)
-    return fields
+class _ConfigLoader(yaml.SafeLoader):
+    """Check explicit YAML keys before merges and dict construction lose them."""
+
+    def compose_mapping_node(self, anchor: Any) -> MappingNode:
+        node = super().compose_mapping_node(anchor)
+        seen: set[str] = set()
+        for key, _ in node.value:
+            if key.tag == "tag:yaml.org,2002:merge":
+                continue  # An explicit key may override a merged default.
+            if key.tag != "tag:yaml.org,2002:str":
+                raise ValueError(f"line {key.start_mark.line + 1}: mapping keys must be strings; quote {key.value!r}")
+            if key.value in seen:
+                raise ValueError(f"line {key.start_mark.line + 1}: duplicate YAML key {key.value!r}")
+            seen.add(key.value)
+        return node
 
 
 def _validate_cmd_templates(benches: List[Benchmark], grid: Dict[str, List[Any]]) -> None:
@@ -70,7 +77,11 @@ def _validate_cmd_templates(benches: List[Benchmark], grid: Dict[str, List[Any]]
     """
     known = set(grid) | BUILTIN_PLACEHOLDER_NAMES
     for bench in benches:
-        missing = sorted(_template_fields(bench.cmd) - known)
+        try:
+            fields = template_fields(bench.cmd)
+        except ValueError as e:
+            raise ValueError(f"Benchmark '{bench.name}' cmd {bench.cmd!r} cannot be expanded: {e}") from None
+        missing = sorted(fields - known)
         if missing:
             grid_keys = ", ".join(sorted(grid)) or "(none)"
             builtins = ", ".join(sorted(BUILTIN_PLACEHOLDER_NAMES))
@@ -79,11 +90,13 @@ def _validate_cmd_templates(benches: List[Benchmark], grid: Dict[str, List[Any]]
                 f"{', '.join(missing)}. Available grid keys: {grid_keys}. "
                 f"Built-in placeholders: {builtins}"
             )
-        keys = list(grid)
+        # Unreferenced axes cannot affect this command. Avoid checking the
+        # same command once per combination of those axes.
+        keys = [key for key in grid if key in fields]
         for combo in product(*(grid[key] for key in keys)):
             params = dict(zip(keys, combo))
             try:
-                format_cmd(bench.cmd, params)
+                split_command(format_cmd(bench.cmd, params))
             except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
                 raise ValueError(
                     f"Benchmark '{bench.name}' cmd {bench.cmd!r} cannot be expanded "
@@ -97,7 +110,8 @@ def _validate_cmd_templates(benches: List[Benchmark], grid: Dict[str, List[Any]]
 #: `summarize.NON_KEY_COLUMNS` and `METRIC_SUFFIXES`, kept separate so loading a
 #: config does not import pandas.
 RESERVED_AXIS_NAMES = frozenset(
-    {"bench", "time_source", "ok", "failed", "timeout", "error", "skipped"}
+    {"bench", "time_source", "ok", "failed", "timeout", "error", "skipped", "retried"}
+    | {"_tembench_point", "_group_all", "_series", "_series_label"}
     # Fields of a trial record, which a grid axis would collide with when the
     # records are flattened into a table.
     | {"ts", "status", "rc", "wall_ms", "reported_ms", "peak_rss_mb", "stdout",
@@ -113,24 +127,28 @@ def _validate_grid(path: Path, grid: Any) -> Dict[str, List[Any]]:
     if not isinstance(grid, dict):
         raise ValueError(f"{path}: grid must be a mapping of axis name to a list of values")
     for key, values in grid.items():
+        if not key.strip():
+            raise ValueError(f"{path}: grid axis names must not be blank")
         # A bare string is iterable, so it would be swept one character at a time.
         if not isinstance(values, list):
             raise ValueError(
                 f"{path}: grid.{key} must be a list of values (got {values!r}); "
                 f"write it as [{values!r}] for a single value"
             )
-        if str(key) in RESERVED_AXIS_NAMES or str(key).endswith(_METRIC_SUFFIXES):
+        if key in RESERVED_AXIS_NAMES or key.endswith(_METRIC_SUFFIXES):
             raise ValueError(
                 f"{path}: grid axis name {key!r} is reserved for summary columns; "
                 "rename it"
             )
         for value in values:
             # A grid value is one command argument and one table cell.
-            if value is not None and not isinstance(value, (str, int, float)):
+            if isinstance(value, bool) or not isinstance(value, (str, int, float)):
                 raise ValueError(
                     f"{path}: grid.{key} values must be numbers or strings "
                     f"(got {value!r}); quote a value to pass it as text"
                 )
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{path}: grid.{key} numbers must be finite (got {value!r})")
     empty_axes = sorted(str(key) for key, values in grid.items() if not values)
     if empty_axes:
         raise ValueError(
@@ -158,9 +176,9 @@ def _validate_limits(limits: Limits) -> None:
     _check_type("rss_poll_interval_sec", limits.rss_poll_interval_sec, (int, float), "a number")
     if limits.timeout_sec is not None:
         _check_type("timeout_sec", limits.timeout_sec, (int, float), "a number")
-    if limits.rss_poll_interval_sec <= 0:
+    if not 0 < limits.rss_poll_interval_sec < math.inf:
         raise ValueError(
-            "limits.rss_poll_interval_sec must be positive "
+            "limits.rss_poll_interval_sec must be positive and finite "
             f"(got {limits.rss_poll_interval_sec})"
         )
     if limits.growth_key is not None and not isinstance(limits.growth_key, str):
@@ -175,9 +193,9 @@ def _validate_limits(limits: Limits) -> None:
         raise ValueError(f"limits.warmups must not be negative (got {limits.warmups})")
     if limits.workers < 1:
         raise ValueError(f"limits.workers must be at least 1 (got {limits.workers})")
-    if limits.timeout_sec is not None and limits.timeout_sec <= 0:
+    if limits.timeout_sec is not None and not 0 < limits.timeout_sec < math.inf:
         raise ValueError(
-            f"limits.timeout_sec must be positive when set (got {limits.timeout_sec})"
+            f"limits.timeout_sec must be positive and finite when set (got {limits.timeout_sec})"
         )
 
 
@@ -197,18 +215,26 @@ def _load_benchmark(path: Path, entry: Any) -> Benchmark:
     for optional in ("build", "workdir"):
         if entry.get(optional) is not None and not isinstance(entry[optional], str):
             raise ValueError(f"{path}: benchmark {name!r} {optional} must be a string")
-    env = entry.get("env") or {}
+        if entry.get(optional) and "\0" in entry[optional]:
+            raise ValueError(f"{path}: benchmark {name!r} {optional} contains a NUL character")
+    env = entry.get("env")
+    if env is None:
+        env = {}
     if not isinstance(env, dict):
         raise ValueError(f"{path}: benchmark {name!r} env must be a mapping")
-    return Benchmark(**{**entry, "env": {str(k): _env_value(path, name, k, v) for k, v in env.items()}})
+    return Benchmark(**{**entry, "env": {k: _env_value(path, name, k, v) for k, v in env.items()}})
 
 
-def _env_value(path: Path, bench: str, key: object, value: object) -> str:
+def _env_value(path: Path, bench: str, key: str, value: object) -> str:
     """Render an env value as the string the child will see.
 
     A subprocess environment holds only strings, but YAML reads `1` as an int,
     `true` as a bool, and an empty value as null.
     """
+    if not key.strip() or "=" in key or "\0" in key:
+        raise ValueError(f"{path}: benchmark {bench!r} has an invalid env key {key!r}")
+    if isinstance(value, str) and "\0" in value:
+        raise ValueError(f"{path}: benchmark {bench!r} env.{key} contains a NUL character")
     if value is None:
         raise ValueError(
             f"{path}: benchmark {bench!r} env.{key} has no value; write \"\" for an empty string"
@@ -221,11 +247,19 @@ def _env_value(path: Path, bench: str, key: object, value: object) -> str:
 
 
 def load_config(path: Path) -> Config:
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    data = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_ConfigLoader)
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a YAML mapping at the top level")
 
-    benches = [_load_benchmark(path, b) for b in data.get("benchmarks") or []]
+    unknown = sorted(set(data) - set(Config.__dataclass_fields__))
+    if unknown:
+        raise ValueError(f"{path}: unknown top-level key(s): {', '.join(unknown)}")
+    entries = data.get("benchmarks")
+    if entries is not None and not isinstance(entries, list):
+        raise ValueError(f"{path}: benchmarks must be a list of mappings with name and cmd")
+    benches = [_load_benchmark(path, b) for b in entries or []]
     if not benches:
         raise ValueError(f"{path}: no benchmarks defined")
     names = [bench.name for bench in benches]
@@ -237,7 +271,9 @@ def load_config(path: Path) -> Config:
 
     grid = _validate_grid(path, data.get("grid"))
 
-    limits_data = data.get("limits") or {}
+    limits_data = data.get("limits")
+    if limits_data is None:
+        limits_data = {}
     if not isinstance(limits_data, dict):
         raise ValueError(f"{path}: limits must be a mapping")
     unknown = sorted(set(limits_data) - set(Limits.__dataclass_fields__))
@@ -248,8 +284,8 @@ def load_config(path: Path) -> Config:
         )
     limits = Limits(**limits_data)
     pin_cpu = data.get("pin_cpu", None)
-    if pin_cpu is not None and (isinstance(pin_cpu, bool) or not isinstance(pin_cpu, int)):
+    if pin_cpu is not None and (isinstance(pin_cpu, bool) or not isinstance(pin_cpu, int) or pin_cpu < 0):
         raise ValueError(f"{path}: pin_cpu must be a CPU index (got {pin_cpu!r})")
-    _validate_cmd_templates(benches, grid)
     _validate_limits(limits)
+    _validate_cmd_templates(benches, grid)
     return Config(benchmarks=benches, grid=grid, limits=limits, pin_cpu=pin_cpu)

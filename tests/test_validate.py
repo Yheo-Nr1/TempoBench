@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import textwrap
 from pathlib import Path
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
@@ -48,6 +49,67 @@ def test_validate_probes_the_cheapest_grid_point(tmp_path: Path):
     assert result.exit_code == 0, result.output
     assert "{'n': 2}" in result.output, "a probe must not cost more than it has to"
     assert "Config is runnable" in result.output
+
+
+def test_validate_counts_the_grid_without_allocating_it(tmp_path: Path):
+    cfg = _config(tmp_path, """
+        benchmarks:
+          - name: t
+            cmd: "echo {n:0{width}d}"
+        grid:
+          n: [64, 2, 16]
+          width: [4, 5]
+          variant: [a, b]
+    """)
+    with patch("tembench.runner.grid.product", side_effect=AssertionError("unnecessary grid expansion")):
+        result = runner.invoke(app, ["validate", "--config", str(cfg), "--no-probe"])
+    assert result.exit_code == 0, result.output
+    assert "12 grid point(s)" in result.output
+    assert "echo 0002" in result.output
+    assert "Unused grid axis in this command: variant" in result.output
+
+
+def test_validate_prints_command_as_literal_text(tmp_path: Path):
+    cfg = _config(tmp_path, """
+        benchmarks:
+          - name: "test[/bold]"
+            cmd: "echo {n}"
+        grid:
+          n: ["[/red]"]
+    """)
+    result = runner.invoke(app, ["validate", "--config", str(cfg), "--no-probe"])
+    assert result.exit_code == 0, result.output
+    assert "test[/bold]" in result.output
+    assert "[/red]" in result.output
+
+
+def test_validate_catches_an_invalid_later_command_before_building(tmp_path: Path):
+    cfg = _config(tmp_path, """
+        benchmarks:
+          - name: t
+            build: "echo build"
+            cmd: "{program:raw}"
+        grid:
+          program: ["echo ok", " "]
+    """)
+    with patch("tembench.cli.commands.validate.build_once") as build:
+        result = runner.invoke(app, ["validate", "--config", str(cfg)])
+    build.assert_not_called()
+    assert result.exit_code == 1, result.output
+    assert "empty command" in result.output
+
+
+def test_validate_invalid_quoting_with_probe_disabled(tmp_path: Path):
+    if sys.platform == "win32":
+        return  # CreateProcess takes a raw string.
+    cfg = _config(tmp_path, """
+        benchmarks:
+          - name: test
+            cmd: "echo 'unfinished"
+    """)
+    result = runner.invoke(app, ["validate", "--config", str(cfg), "--no-probe"])
+    assert result.exit_code == 1, result.output
+    assert "No closing quotation" in result.output
 
 
 def test_validate_fails_on_a_command_that_cannot_run(tmp_path: Path):
