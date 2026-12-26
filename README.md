@@ -15,14 +15,14 @@ A language-agnostic benchmarking CLI that runs any command with parameter sweeps
 - **Parallel execution** — run grid points concurrently with `--workers`/`-j` to cut total benchmark time on multi-core machines.
 - **Metrics collection** — wall-clock time and peak RSS are captured per trial using OS-native tools (`psutil`), with outlier filtering via Tukey fences.
 - **Self-reported timing** — a benchmarked command can print its own inner timing so process startup is excluded from the measurement. See [Measuring the work, not the process](#measuring-the-work-not-the-process).
-- **Complexity estimation** — observed runtimes are fitted against nine classes from O(1) to O(n² 2ⁿ) using a multi-layer algorithm (outlier-robust constant detection, log-log slope fallback, step-up OLS with adaptive thresholds, and tail-ratio guards). The best model is selected and overlaid on plots.
+- **Complexity estimation** — observed runtimes are fitted against nine classes from O(1) to O(n² 2ⁿ) using constant detection, a short-series slope estimate, relative-error fits ranked by AIC, and a final growth check. The best model is selected and overlaid on plots.
 - **Fit confidence** — every fitted class is reported with a confidence rating and the caveats behind it, so a class the measurements cannot support is never presented as though they did.
 - **CI-ready exit codes** — a run in which trials failed, or a summary with nothing in it, exits non-zero instead of reporting success.
 - **Interactive charts** — Vega-Lite charts with click-to-toggle legend, crosshair tooltips, and smooth fit curves. Data points shown as discrete markers, fit lines as smooth interpolated curves. Every grid axis besides the input size gets its own series, and grid points where no trial succeeded (or values a log axis cannot show) are left out with a note on the chart rather than drawn as zero.
 - **Rich CLI output** — live progress bars, colored status tables, and system-info display powered by [Rich](https://github.com/Textualize/rich).
-- **Reports & dashboards** — a single-file HTML report that leads with each series' complexity class and confidence, then trial status counts, the runtime chart, complexity fits, the results table, the grid points that produced no measurement, and system information; a dashboard combining the runtime, memory, heatmap and per-size distribution charts; and a comparison report from `compare` that leads with each point's verdict and change against the baseline. Pages follow the system's light or dark theme. Chart data and styling are embedded; the Vega renderer loads from a CDN, so drawing charts needs network access.
+- **Reports & dashboards** — review complexity fits, trial outcomes, timings, and system information in a single HTML report. The dashboard combines runtime, memory, heatmap, and per-size distribution charts. Pages support light and dark themes and [offline export](#offline-reports).
 - **Reels** — `tembench reel` turns a finished run into a ~25-second vertical video with a synthesised soundtrack, for sharing or teaching: the run replayed, every complexity class morphed through, and, for series that share a class, their curves collapsing into one. See [Reels](#reels).
-- **Baseline comparison** — flag regressions against a previous run above a configurable threshold. Rows match on whatever grid columns the two summaries share, so any sweep works.
+- **Baseline comparison** — flag regressions against a previous run above a configurable threshold. The grid columns shared by both summaries must identify each row uniquely.
 - **Reproducibility** — a provenance snapshot records the seed, invocation, and the CPU/memory of the machine that ran the benchmark. Reports read it back, so a report built on your laptop still describes the CI runner that produced the numbers.
 
 ## Installation
@@ -38,11 +38,11 @@ pip install -e .
 For `tembench reel`, add the `reel` extra (`pip install -e ".[reel]"`) and have
 `ffmpeg` on the PATH.
 
-For development (adds pytest, ruff, mypy, and matplotlib):
+For development, install the test tools, Matplotlib, and the offline renderer.
 
 ```bash
 pip install -e ".[dev]"
-pytest          # ~25s; compiles the cross-language example if g++ and rustc exist
+pytest          # compiles the cross-language example if g++ and rustc exist
 ruff check src tests
 mypy
 ```
@@ -104,6 +104,32 @@ tembench plot --summary artifacts/summary.csv --out-html artifacts/runtime.html
 tembench report --summary artifacts/summary.csv
 ```
 
+### Offline reports
+
+By default, the browser loads Vega from a CDN. To share interactive charts
+with someone who has no network access, install the optional renderer on the
+machine that generates the HTML.
+
+```bash
+pip install -e ".[offline]"
+tembench report --summary artifacts/summary.csv --offline
+tembench dashboard --summary artifacts/summary.csv --offline
+```
+
+The same `--offline` flag works with `plot`, `memory`, `heatmap`, and `compare`.
+It embeds one copy of the renderer per page. The recipient only needs the HTML
+file and a browser. Dashboard boxplots omit raw command lines and output.
+Before sharing a report, check the grid values and recorded provenance,
+which can include your working directory and the invocation.
+
+Tables with eight or more rows have a local search field. Enter several words
+to find rows containing all of them. Activate a column heading to sort ascending,
+again for descending, and a third time to restore the original order.
+
+`report` computes fits from the selected summary and axis options. To reuse a
+specific export, pass `--fits artifacts/fits.csv`. A neighbouring fits file
+could describe a previous run or a different metric, so it is only used on request.
+
 ## Examples
 
 | Example | What it shows |
@@ -158,8 +184,8 @@ $ tembench plot --summary artifacts/summary.csv
 Axes  x = vertices, series = algorithm (inferred; override with --x / --color)
 ```
 
-Pass `--x` and `--color` to override the inference; `compare` likewise joins on
-whatever grid columns the two summaries share.
+Pass `--x` and `--color` to override the inference. Comparisons use the
+shared grid columns when they uniquely identify each point.
 
 ## Reels
 
@@ -228,8 +254,9 @@ TEMPOBENCH_MS: 12.345
 
 The marker is deliberately trivial so any language can emit it — `:`, `=`, or a
 space all work as the separator, and if it is printed more than once the last
-occurrence wins. It may appear anywhere in the output, however much is printed
-after it. `examples/unique_impl.py` shows the pattern, and
+valid occurrence wins. Put the marker on its own line of at most 64 KiB,
+including the line ending. It may appear anywhere in stdout.
+`examples/unique_impl.py` shows the pattern, and
 [`examples/cross_language`](examples/cross_language) does the same in C++, Rust
 and Python.
 
@@ -241,11 +268,16 @@ Then choose how durations are taken, via `limits.metric`:
 | `reported` | Require the marker; a trial without one is recorded as failed.                |
 | `wall`     | Always use wall-clock time of the whole process.                              |
 
-Both readings are always kept in `runs.jsonl` (`wall_ms` and `reported_ms`), so
-the startup cost stays inspectable. `summarize` picks the canonical duration per
-series into `time_ms_*` and records which one it used in `time_source`. It never
-mixes the two inside a series — a series where only some trials reported would
-otherwise show a step no algorithm produces.
+TempoBench keeps wall time and any reported reading in `runs.jsonl`.
+In `auto` mode, `summarize` uses reported time only when every successful
+trial at that grid point supplied a valid reading. Otherwise it uses wall
+time for the whole point. The `time_ms_*` columns hold the selected values
+and `time_source` records the choice. Dashboard boxplots follow the same rule.
+
+A switch between timing sources across input sizes can make process startup
+look like a change in algorithmic growth. Fits flag this as `mixed-time-sources`.
+Choose `metric: reported` to require consistent markers or `metric: wall` to
+include startup across the sweep.
 
 If the command cannot be modified, use wall clock but push `n` high enough that
 the constant is negligible. TempoBench flags the fit as `overhead-dominated`
@@ -253,10 +285,9 @@ when it is not.
 
 ## Fit Confidence
 
-Fitting always returns a class. Whether that class means anything depends on the
-measurements behind it, so every fit is reported with a confidence rating and
-the reasons for it, in `fits.csv` (`confidence`, `confidence_notes`), in the
-terminal, in chart tooltips, and in the HTML report.
+Fitting requires at least two distinct measured input sizes. You can see the
+confidence rating and its reasons in the terminal, chart tooltips, HTML report,
+and the `confidence` and `confidence_notes` columns of `fits.csv`.
 
 `fits.csv` names the best rival class in `runner_up` and records how far
 behind it scored in `model_margin` — an ordinary ΔAIC, computed from the
@@ -285,12 +316,13 @@ two or more give `low`:
 | `constant-class`     | The fit is `O(1)`. A flat curve is also what a sweep that never reached large enough inputs looks like, so `O(1)` is never rated `high`. |
 | `outlier-dropped`    | `O(1)` only after discarding one outlying reading (never the largest input). |
 | `non-positive-timings` | Some durations are zero or negative — below timer resolution; they are left out of the exponent estimate. |
+| `mixed-time-sources` | Input sizes in one series use different timing sources. |
 | `thin-samples`       | Fewer than 3 trials per input size.                        |
 | `unstable-timings`   | Repeated trials of one point disagree by over 50% of its median — usually a busy machine. |
 
 Confidence is advisory: it never changes the fitted bound, only how much you
 should trust the label on it. Rows with a missing or non-finite size or duration
-are ignored, and a series left with fewer than two points is not fitted.
+are ignored, and a series needs two distinct remaining input sizes for a fit.
 `fits.csv` carries the caveats twice: as prose in `confidence_notes`, and as
 the codes above in `caveats`, for scripts and CI checks.
 
@@ -337,20 +369,44 @@ empty artifacts:
 | No trial succeeded                          | 1    | —                  |
 | Some trials failed or errored               | 1    | `--allow-failures` |
 | Trials timed out or were skipped            | 0    | `--strict` makes it 1 |
-| `summarize` found no successful trials      | 1    | —                  |
+| `summarize` found no usable timing         | 1    | —                  |
+| `summarize` skipped malformed JSONL records but found usable timings | 0 | `--strict` makes it 1 |
+| `compare` found ambiguous rows or an unusable baseline | 1 | — |
 | A chart or report was asked for empty data  | 1    | —                  |
 | `compare` detected a regression             | 1    | —                  |
 | `compare`: a point the baseline measured has no timing now (all trials failed, or it is missing) | 1 | — |
 
-A failing run prints each distinct failure with the command's own last message,
-rather than only a count.
+### Recovering a partial run
 
-`summarize` keeps a row for every grid point that was attempted, including one
-where every trial failed or timed out; its timing columns are empty and its
-status counts say why. `compare` treats such a row as a regression when the
-baseline measured it. When one summary's timing is self-reported and the
-other's is wall clock for the same point, `compare` judges that point on wall
-clock, since the difference between the two is process startup.
+Sequential runs write each repetition as it finishes. Parallel workers return
+a batch after each grid point. A new run overwrites `runs.jsonl` by default.
+Use `run --append` to add another full sweep. Its exit code covers only the
+new trials. It runs previously measured points again.
+
+`inspect` and `summarize` warn about malformed records and identify the first
+affected line. Use strict mode in CI to stop before writing a partial summary.
+
+```bash
+tembench inspect --runs artifacts/runs.jsonl --status failed -n 5
+tembench summarize --strict --runs artifacts/runs.jsonl --out-csv artifacts/summary.csv
+```
+
+### Comparing against a baseline
+
+```bash
+tembench compare --baseline baseline/summary.csv --current artifacts/summary.csv \
+  --threshold 5 --output artifacts/comparison.html --output-csv artifacts/comparison.csv
+```
+
+The shared grid columns must identify at most one row in each summary.
+A missing point or an empty duration fails the comparison if the baseline
+measured that point. When the timing source changes, TempoBench compares
+the matching wall times. Both must be available for that point.
+
+`--threshold` is a finite, non-negative percentage. With a 5% threshold,
+a change from 100 to 105 ms passes and 105.001 ms fails. A zero baseline
+has no percentage change, so the percentage cell stays blank and any
+positive increase counts as a regression.
 
 ## Parallel Execution
 
@@ -371,6 +427,11 @@ limits:
 > may show more variance than sequential runs. Use `-j 1` (default) for
 > publication-quality measurements; use `-j N` for rapid iteration and CI.
 
+On Linux, parallel runs from Python scripts start fresh workers to avoid
+inheriting locks held by other threads. If you call `run_benchmarks` from a
+script with multiple workers, put that call under `if __name__ == "__main__":`.
+The CLI handles worker startup automatically.
+
 In sequential mode, `prune_on_timeout` and `pin_cpu` work as expected.
 In parallel mode, CPU pinning is disabled, and pruning only skips the remaining
 repeats of the grid point that timed out: larger inputs are not pruned, since
@@ -378,7 +439,7 @@ grid points are dispatched independently.
 
 ## Artifacts
 
-All output is written to the `--out-dir` directory (default `artifacts/`):
+The default directory is `artifacts/`. Use `run --out-dir` to relocate the raw results and provenance, and pass the new paths to subsequent commands.
 
 | File              | Format | Contents                                      |
 |-------------------|--------|-----------------------------------------------|
@@ -387,7 +448,7 @@ All output is written to the `--out-dir` directory (default `artifacts/`):
 | `summary.csv`     | CSV    | Median/mean/p10/p90 per grid point, for both the canonical (`time_ms_*`) and wall-clock (`wall_ms_*`) durations |
 | `runtime.html`    | HTML   | Vega-Lite runtime chart with complexity overlay |
 | `fits.csv`        | CSV    | Best-fit model, runner-up and margin, exponent CI, coefficients, residuals, and confidence with its caveats per series |
-| `report.html`     | HTML   | Self-contained report: per-series complexity cards, run overview, runtime chart drawn from the summary, fits, results, and system info |
+| `report.html`     | HTML   | Complexity cards, run overview, chart, fits, results, and system information. Add `--offline` for a self-contained file. |
 
 ## Complexity Fitting
 
@@ -420,7 +481,7 @@ faster one: `C·n − b` imitates `n log n` over a finite range.
    fitted baseline, so they describe the work: O(n²) plus startup measures
    n^2.0, not the n^0.5 its raw log-log slope shows.
 
-The selected fit is scaled up by the smallest factor that makes it a proper **upper bound** — the fit line sits at or above every observed data point, as Big-O semantics require, while staying as tight at small n as at large. The plot shows the Big-O class (e.g. `O(n log n)`) on the curve, and the chart subtitle lists the concrete bound formula of each series (e.g. `T(n) ≤ 5.36e-05·n·log(n) + 55.7`), which is also in the curve's tooltip. Use `--complexity-strategy strict` to surface an empirical exponent band like `O(n^1.08±0.07)` when the confidence interval overlaps a neighboring class boundary.
+The selected fit is scaled up by the smallest factor that makes it a proper **upper bound** — the fit line sits at or above every observed data point, as Big-O semantics require, while staying as tight at small n as at large. The plot labels each curve with its Big-O class and shows the bound formula in its tooltip. Use `--complexity-strategy strict` to surface an empirical exponent band like `O(n^1.08±0.07)` when the confidence interval overlaps a neighboring class boundary.
 
 ```bash
 tembench plot --summary artifacts/summary.csv --export-fits artifacts/fits.csv
@@ -433,6 +494,12 @@ tembench plot --summary artifacts/summary.csv --out-html -  # Vega-Lite JSON to 
 series, so the headline result is visible without opening the HTML.
 
 ## Configuration Reference
+
+Use unique YAML keys and benchmark names. The supported top-level keys are
+`benchmarks`, `grid`, `limits`, and `pin_cpu`. Grid values must be finite numbers
+or strings. Quote names or values like `"on"`, `"off"`, `"true"`, and `"null"`
+so YAML preserves them as text. `validate --no-probe` checks the configuration
+and command expansion without running a build or benchmark.
 
 ```yaml
 benchmarks:

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- Added `--offline` to all HTML commands through the optional `offline` extra.
+  Long tables support filtering and sorting. HTML and JSON exports handle
+  sweeps beyond Altair's default 5,000-row limit.
+- Dashboard boxplots respect the selected timing source, separate additional
+  grid axes, and omit captured output. Reports count retry attempts and
+  recalculate fits unless `--fits` selects an export.
+- Summaries use grouped percentile calculations and discard command output
+  before aggregation. `summarize --strict` rejects malformed records.
+  `inspect` keeps only the requested recent records in memory.
+- Fits require two distinct input sizes and flag mixed timing sources.
+  CSV readers preserve labels such as `NA` and numeric benchmark names.
+- Comparisons reject ambiguous keys, invalid thresholds, and unusable
+  baselines. Regression checks use unrounded measurements and require
+  comparable timings when a source changes.
+- Serial runs flush each repetition. Linux scripts spawn fresh workers to
+  avoid inheriting thread locks. Parallel queues and output processing
+  use bounded memory. Timeouts account for time spent sampling memory.
+  Appending preserves a previous record that lacks a final newline.
+- Configuration checks catch duplicate and unknown keys, invalid command
+  expansions, and non-finite limits. Quote boolean and null grid labels.
+  Timing markers require a separator and a line no longer than 64 KiB.
+
 ## 0.3.0
 
 This release makes complexity fits markedly more accurate and their confidence
