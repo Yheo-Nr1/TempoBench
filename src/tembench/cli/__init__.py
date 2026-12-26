@@ -14,6 +14,7 @@ from .commands import (  # noqa: F401  (import-for-side-effects)
     heatmap,
     inspect,
     memory,
+    plan,
     plot,
     reel,
     report,
