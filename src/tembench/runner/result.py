@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from typing import IO, Literal
+from typing import IO, TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .resume import Point, Sweep
 
 TrialStatus = Literal["ok", "failed", "timeout", "error", "skipped"]
 
@@ -115,18 +118,24 @@ TrialCallback = Callable[[str, dict[str, object], int, int, TrialResult], None]
 class ResultWriter:
     """Append trial records to runs.jsonl as they finish, and report progress."""
 
-    def __init__(self, handle: IO[str], repeats: int, on_trial: TrialCallback | None):
+    def __init__(self, handle: IO[str], repeats: int, on_trial: TrialCallback | None, sweep: Sweep):
         self._handle = handle
         self._repeats = repeats
         self._on_trial = on_trial
+        self._sweep = sweep
 
-    def emit(self, bench: str, params: dict[str, object], results: list[TrialResult]) -> None:
-        for rep, rec in enumerate(results, 1):
-            self.emit_one(bench, params, rep, rec)
+    def points(self, bench: str, grid: list[dict[str, object]]) -> Iterator[Point]:
+        return self._sweep.points(bench, grid, self._repeats)
 
-    def emit_one(self, bench: str, params: dict[str, object], rep: int, rec: TrialResult) -> None:
-        # Flushed per record, so a sweep that is interrupted keeps its data.
-        self._handle.write(json.dumps(rec.to_dict()) + "\n")
-        self._handle.flush()
-        if self._on_trial:
-            self._on_trial(bench, params, rep, self._repeats, rec)
+    def emit(self, bench: str, point: Point, results: Iterable[TrialResult]) -> bool:
+        """Flush each final repetition and report whether any timed out."""
+        timed_out = False
+        for rep, rec in enumerate(results, self._repeats - point.remaining + 1):
+            row = rec.to_dict()
+            row.update(run_id=self._sweep.run_id, point_index=point.index, rep=rep)
+            self._handle.write(json.dumps(row) + "\n")
+            self._handle.flush()
+            if self._on_trial:
+                self._on_trial(bench, point.params, rep, self._repeats, rec)
+            timed_out |= rec.status == "timeout"
+        return timed_out

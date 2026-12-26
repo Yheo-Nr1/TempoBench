@@ -19,6 +19,7 @@ from rich.progress import (
 from rich.table import Table
 from rich.text import Text
 
+from ...planning import select_sweep
 from ...runner import TrialResult, run_benchmarks
 from ..app import app, console, fail, load_config_or_fail, print_artifact, print_heading
 
@@ -50,6 +51,11 @@ def run(
     append: bool = typer.Option(
         False, help="Append to existing runs.jsonl instead of overwriting it"
     ),
+    resume: bool = typer.Option(
+        False, "--resume", help="Continue an interrupted sweep, keeping every recorded repetition"
+    ),
+    bench: list[str] = typer.Option(None, "--bench", help="Run a named benchmark (repeat for more names)"),
+    where: list[str] = typer.Option(None, "--where", help="Select grid values with AXIS=VALUE (repeatable)"),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Suppress progress output"),
     workers: int = typer.Option(
         0, "--workers", "-j", help="Parallel workers (0 = use config value, default 1)"
@@ -74,9 +80,14 @@ def run(
         raise fail("--workers must not be negative.")
     if retries < 0:
         raise fail("--retries must not be negative.")
+    if append and resume:
+        raise fail("--append and --resume are mutually exclusive.")
     # --workers overrides the config; 0 keeps the config's value.
     cfg = load_config_or_fail(config, workers=workers or None)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg = select_sweep(cfg, bench=bench, where=where)
+    except ValueError as exc:
+        raise fail(str(exc)) from None
     results_path = out_dir / "runs.jsonl"
 
     points = math.prod(len(values) for values in cfg.grid.values())
@@ -96,12 +107,13 @@ def run(
             )
         console.print()
 
-    # Count the final records as they are written. Even on --append, only
-    # this invocation determines the exit status. Never reread captured logs.
+    # Resume counts the entire sweep. An independent --append invocation
+    # still determines its exit status from new records alone.
     statuses: Counter[str] = Counter()
     reasons: Counter[tuple[str, str]] = Counter()
     measured_ms = 0.0
     retried = 0
+    reused = 0
     progress = Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -112,7 +124,7 @@ def run(
     )
     task_id = progress.add_task("Running benchmarks", total=total_trials)
 
-    def on_trial(bench_name, params, rep, total_reps, result: TrialResult) -> None:
+    def count_trial(result: TrialResult) -> None:
         nonlocal measured_ms, retried
         statuses[result.status] += 1
         if quiet:
@@ -122,11 +134,29 @@ def run(
         measured_ms += result.wall_ms or 0.0
         if result.status == "ok" and result.attempts > 1:
             retried += 1
+
+    def on_reuse(result: TrialResult) -> None:
+        nonlocal reused
+        reused += 1
+        count_trial(result)
+        if not quiet:
+            progress.update(task_id, advance=1, description="Checking saved trials")
+
+    def on_trial(bench_name, params, rep, total_reps, result: TrialResult) -> None:
+        count_trial(result)
+        if quiet:
+            return
         label = f"[dim]{escape(bench_name)}[/dim] {escape(str(params))}"
         progress.update(task_id, advance=1, description=label)
 
-    with progress:
-        run_benchmarks(cfg, results_path, seed=seed, retries=retries, on_trial=on_trial, append=append)
+    try:
+        with progress:
+            run_benchmarks(
+                cfg, results_path, seed=seed, retries=retries, on_trial=on_trial,
+                append=append, resume=resume, on_reuse=on_reuse,
+            )
+    except (OSError, ValueError) as exc:
+        raise fail(str(exc)) from None
 
     elapsed = time.perf_counter() - started
     broken = sum(statuses.get(s, 0) for s in _BROKEN_STATUSES)
@@ -134,6 +164,8 @@ def run(
 
     if not quiet:
         console.print()
+        if resume:
+            console.print(f"Reused {reused} saved trial(s). Recorded {total_trials - reused} new trial(s).")
         summary = Table(title="Run complete", box=None)
         summary.add_column("Successful", justify="right", style="green bold")
         summary.add_column("Failed", justify="right", style="red bold")

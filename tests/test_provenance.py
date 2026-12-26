@@ -151,3 +151,14 @@ def test_report_warns_when_appended_runs_used_different_machines(tmp_path: Path)
     html = generate_report(_summary(tmp_path), provenance_json=prov)
     assert "2 different" in html
     assert "not comparable" in html
+
+
+def test_report_warns_if_a_sweep_resumed_on_another_machine(tmp_path: Path):
+    write_provenance(tmp_path, seed=1, workers=1)
+    original = read_provenance(tmp_path / PROVENANCE_FILENAME)
+    assert original is not None
+    original["system"]["hostname"] = "previous-runner"
+    write_provenance(tmp_path, seed=1, workers=1, resumed_from=original)
+    html = generate_report(_summary(tmp_path), provenance_json=tmp_path / PROVENANCE_FILENAME)
+    assert "resumed 1 time" in html
+    assert "2 different machines" in html

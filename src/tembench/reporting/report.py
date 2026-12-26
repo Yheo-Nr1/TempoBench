@@ -236,6 +236,17 @@ def generate_report(
                 "machines, so their timings are not comparable.</strong>"
             )
 
+    resumes = (recorded or {}).get("resumes")
+    if isinstance(resumes, list) and resumes:
+        snapshots = [sysinfo] + [r.get("system") for r in resumes if isinstance(r, dict)]
+        hosts = {str(s.get("hostname")) for s in snapshots if isinstance(s, dict) and s.get("hostname")}
+        sysinfo_origin += f" — resumed {len(resumes)} time(s)"
+        if len(hosts) > 1:
+            sysinfo_origin += (
+                f'. <strong class="warn-text">This sweep spans {len(hosts)} different '
+                "machines, so their timings are not comparable.</strong>"
+            )
+
     time_col = preferred_time_column(df.columns)
     x = x or infer_x_column(df)
     if series is None and x is not None:

@@ -189,8 +189,6 @@ def trial_frame(
     neither in an aggregate nor in the data embedded in a shared dashboard.
     """
     fields = ["bench", "status", "metric", "wall_ms", "reported_ms", "peak_rss_mb"]
-    if extra_metric and extra_metric not in fields:
-        fields.append(extra_metric)
     keys: dict[str, None] = {}
     records = []
     for row in iter_jsonl(path, diagnostics):
@@ -201,7 +199,11 @@ def trial_frame(
         params = row.get("params", {})
         for key in params:
             keys[key] = None
+        # A requested extra metric may also be a grid axis, e.g. "rep".
+        # The runner's checkpoint metadata must never replace a grid value.
         record = {**params, **{c: row[c] for c in fields if c in row}}
+        if extra_metric and extra_metric not in record and extra_metric in row:
+            record[extra_metric] = row[extra_metric]
         for field in ("wall_ms", "reported_ms", "peak_rss_mb"):
             if isinstance(record.get(field), bool):
                 record[field] = None
