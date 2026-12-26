@@ -11,6 +11,7 @@ same name, so a config can still sweep over e.g. several interpreters.
 
 from __future__ import annotations
 
+import os
 import string
 import sys
 from typing import Any, Dict
@@ -20,7 +21,10 @@ from .command import quote_argument
 
 def builtin_placeholders() -> Dict[str, Any]:
     """Return the placeholder values that do not come from the grid."""
-    return {"python": sys.executable}
+    # Spawned workers normalize ".." in the path used to start Python.
+    # Keep the same spelling in plans, commands and checkpoint fingerprints.
+    # Resolving symlinks here would lose the virtual environment.
+    return {"python": os.path.normpath(sys.executable) if sys.executable else sys.executable}
 
 
 BUILTIN_PLACEHOLDER_NAMES = frozenset(builtin_placeholders())

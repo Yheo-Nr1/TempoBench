@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import sys
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -14,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, Limits
-from ..placeholders import format_cmd
+from ..placeholders import builtin_placeholders, format_cmd
 from .provenance import PROVENANCE_FILENAME, read_provenance
 from .result import TrialResult
 from .serial import _series_key, _should_prune_key
@@ -31,7 +30,7 @@ def config_fingerprint(cfg: Config, seed: int, retries: int) -> str:
         "seed": seed,
         "retries": retries,
         "cwd": str(Path.cwd()),
-        "python": sys.executable,
+        "python": builtin_placeholders()["python"],
     }
     return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 

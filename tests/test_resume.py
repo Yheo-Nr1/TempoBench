@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,9 @@ from typer.testing import CliRunner
 
 from tembench.cli import app
 from tembench.config import Benchmark, Config, Limits
+from tembench.placeholders import builtin_placeholders
 from tembench.runner import TrialResult, run_benchmarks
+from tembench.runner.resume import config_fingerprint
 
 
 def _cfg(workers: int = 1) -> Config:
@@ -209,3 +212,16 @@ def test_run_rejects_an_output_file_without_a_traceback(tmp_path: Path):
     result = CliRunner().invoke(app, ["run", "--config", "examples/quickstart.yaml", "--out-dir", str(out)])
     assert result.exit_code == 1 and "out" in result.output
     assert out.read_text(encoding="utf-8") == "untouched"
+
+
+def test_worker_and_parent_agree_on_interpreter_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # A worker launched with spawn may collapse the parent's relative segments.
+    # The venv executable itself must remain distinct from system Python.
+    executable = tmp_path / "venv" / "bin" / "python"
+    monkeypatch.setattr(sys, "executable", str(executable))
+    fingerprint = config_fingerprint(_cfg(), 42, 0)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "repo" / ".." / "venv" / "bin" / "python"))
+    assert builtin_placeholders()["python"] == str(executable)
+    assert config_fingerprint(_cfg(), 42, 0) == fingerprint
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "another-venv" / "bin" / "python"))
+    assert config_fingerprint(_cfg(), 42, 0) != fingerprint
