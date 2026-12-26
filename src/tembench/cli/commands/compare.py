@@ -9,14 +9,13 @@ import typer
 from rich.markup import escape
 from rich.panel import Panel
 
-from ...reporting import compare_summaries, generate_comparison_report
-from ...reporting.comparison import SOURCE_CHANGED, comparison_keys, comparison_tally
+from ...reporting.comparison import SOURCE_CHANGED, comparison_keys
+from ...reporting.exports import write_comparison_outputs
 from ..app import (
     OFFLINE_OPTION,
     app,
     console,
     fail,
-    load_summary,
     output_option,
     print_artifact,
     print_heading,
@@ -36,6 +35,9 @@ def compare(
     output_csv: Optional[Path] = typer.Option(
         None, help="Optional path to save comparison CSV"
     ),
+    output_json: Optional[Path] = typer.Option(None, help="Write a versioned JSON summary and every verdict"),
+    output_markdown: Optional[Path] = typer.Option(None, help="Write a short Markdown summary for CI"),
+    output_junit: Optional[Path] = typer.Option(None, help="Write JUnit XML with one test case per configuration"),
     offline: bool = OFFLINE_OPTION,
 ):
     """Compare current benchmark results against a baseline to detect regressions.
@@ -55,23 +57,13 @@ def compare(
     )
 
     try:
-        comparison_df = compare_summaries(
-            load_summary(current), load_summary(baseline), threshold_pct=threshold
+        comparison_df, tally = write_comparison_outputs(
+            current, baseline, output=output, threshold_pct=threshold,
+            output_csv=output_csv, output_json=output_json, output_markdown=output_markdown,
+            output_junit=output_junit, offline=offline,
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         raise fail(f"Cannot compare summaries: {exc}") from None
-    if comparison_df.empty:
-        raise fail(
-            "No comparable data found between current and baseline.",
-            "The summaries must share at least one grid column and one duration column.",
-        )
-
-    tally = comparison_tally(comparison_df, threshold)
-    if not tally["compared"] and not tally["regressions"]:
-        raise fail(
-            "The baseline has no measurements.",
-            "Use a baseline summary with at least one successful timing.",
-        )
     unmeasured = tally["unmeasured"]
     slower = tally["regressions"] - unmeasured
     console.print(
@@ -90,22 +82,11 @@ def compare(
             point = ", ".join(f"{k}={row[k]}" for k in keys)
             console.print(f"    {escape(point)}  [dim]{row['problem']}[/dim]")
 
-    generate_comparison_report(
-        comparison_df=comparison_df,
-        title="TempoBench Comparison Report",
-        threshold_pct=threshold,
-        output_path=output,
-        current_name=current.name if current.name != baseline.name else str(current),
-        baseline_name=baseline.name if current.name != baseline.name else str(baseline),
-        offline=offline,
-    )
-
     console.print()
     print_artifact("Comparison report", output)
-    if output_csv:
-        output_csv.parent.mkdir(parents=True, exist_ok=True)
-        comparison_df.to_csv(output_csv, index=False)
-        print_artifact("Comparison CSV", output_csv)
+    for kind, path in (("CSV", output_csv), ("JSON", output_json), ("Markdown", output_markdown), ("JUnit XML", output_junit)):
+        if path is not None:
+            print_artifact(f"Comparison {kind}", path)
 
     console.print()
     if tally["regressions"] > 0:

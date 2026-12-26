@@ -10,9 +10,10 @@ from concurrent.futures.process import BrokenProcessPool
 import __main__
 
 from ..config import Config
-from .grid import _run_grid_point, error_records
+from .grid import _run_grid_point, error_records, skipped_record
 from .process import build_once
 from .result import ResultWriter, TrialResult
+from .resume import Point
 
 
 def _run_parallel(
@@ -44,16 +45,13 @@ def _run_parallel(
         context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
         for bench in cfg.benchmarks:
-            build_error = build_once(bench)
-            if build_error:
-                for params in points:
-                    writer.emit(bench.name, params, error_records(bench, params, limits.repeats, build_error, limits.metric))
-                continue
+            built = False
+            build_error = None
 
             # Each Future owns its results, including the output tails of
             # every repetition. Bound both queued work and retained results
             # to two grid points per worker, even for a very large sweep.
-            pending: dict[Future[list[TrialResult]], dict[str, object]] = {}
+            pending: dict[Future[list[TrialResult]], Point] = {}
 
             def emit_completed() -> None:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -62,10 +60,22 @@ def _run_parallel(
                     try:
                         results = future.result()
                     except Exception as exc:
-                        results = error_records(bench, point, limits.repeats, str(exc), limits.metric)
+                        results = error_records(bench, point.params, point.remaining, str(exc), limits.metric)
                     writer.emit(bench.name, point, results)
 
-            for params in points:
+            for point in writer.points(bench.name, points):
+                if not point.remaining:
+                    continue
+                params = point.params
+                if limits.prune_on_timeout and point.timed_out:
+                    writer.emit(bench.name, point, (skipped_record(bench, params, limits.metric) for _ in range(point.remaining)))
+                    continue
+                if not built:
+                    build_error = build_once(bench)
+                    built = True
+                if build_error:
+                    writer.emit(bench.name, point, error_records(bench, params, point.remaining, build_error, limits.metric))
+                    continue
                 if len(pending) >= 2 * workers:
                     emit_completed()
                 try:
@@ -75,15 +85,15 @@ def _run_parallel(
                         params,
                         limits.timeout_sec,
                         limits.warmups,
-                        limits.repeats,
+                        point.remaining,
                         retries,
                         limits.rss_poll_interval_sec,
                         limits.metric,
                         limits.prune_on_timeout,
                     )
                 except BrokenProcessPool as exc:
-                    writer.emit(bench.name, params, error_records(bench, params, limits.repeats, str(exc), limits.metric))
+                    writer.emit(bench.name, point, error_records(bench, params, point.remaining, str(exc), limits.metric))
                 else:
-                    pending[future] = params
+                    pending[future] = point
             while pending:
                 emit_completed()

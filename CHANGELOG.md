@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Added `plan` for command previews and launch budgets. `plan`, `run` and
+  `pipeline` share repeatable `--bench` and `--where KEY=VALUE` selectors.
+- Added `run --resume` for compatible serial and parallel checkpoints.
+  New records include a run ID, point index and repetition number. Older
+  and appended logs still work for analysis but cannot be resumed.
+- Added `pipeline` for running, summarizing, fitting, reporting and optionally
+  comparing a sweep. `verify` checks the resulting files against a portable
+  manifest and can require a passing run.
+- Added JSON, Markdown and JUnit XML outputs to `compare`. Missing grid
+  labels are supported in comparison charts with pandas 3.
 - Added `--offline` to all HTML commands through the optional `offline` extra.
   Long tables support filtering and sorting. HTML and JSON exports handle
   sweeps beyond Altair's default 5,000-row limit.

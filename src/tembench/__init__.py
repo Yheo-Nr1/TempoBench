@@ -8,6 +8,9 @@ PROJECT_URL = "https://github.com/djeada/TempoBench"
 __all__ = [
     "cli",
     "config",
+    "manifest",
+    "pipeline",
+    "planning",
     "runner",
     "summarize",
     "plotting",

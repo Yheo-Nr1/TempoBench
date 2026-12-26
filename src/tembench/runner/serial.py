@@ -45,38 +45,46 @@ def _run_serial(
     limits = cfg.limits
     gk = limits.growth_key
     for bench in cfg.benchmarks:
-        build_error = build_once(bench)
-        if build_error:
-            for params in points:
-                writer.emit(bench.name, params, error_records(bench, params, limits.repeats, build_error, limits.metric))
-            continue
-
+        built = False
+        build_error = None
         timed_out_by_series: dict[tuple, set] = {}
-        for params in points:
+        for point in writer.points(bench.name, points):
+            params = point.params
             key_val = params.get(gk) if gk else None
             prune = limits.prune_on_timeout and gk is not None and key_val is not None
             series = _series_key(params, gk) if prune and gk else ()
-            if prune and _should_prune_key(timed_out_by_series.get(series, set()), key_val):
+            if prune and point.timed_out:
+                timed_out_by_series.setdefault(series, set()).add(key_val)
+            if not point.remaining:
+                continue
+            if (limits.prune_on_timeout and point.timed_out) or (
+                prune and _should_prune_key(timed_out_by_series.get(series, set()), key_val)
+            ):
                 writer.emit(
                     bench.name,
-                    params,
-                    [skipped_record(bench, params, limits.metric) for _ in range(limits.repeats)],
+                    point,
+                    (skipped_record(bench, params, limits.metric) for _ in range(point.remaining)),
                 )
                 continue
 
+            if not built:
+                build_error = build_once(bench)
+                built = True
+            if build_error:
+                writer.emit(bench.name, point, error_records(bench, params, point.remaining, build_error, limits.metric))
+                continue
             results = _iter_grid_point(
                 bench,
                 params,
                 limits.timeout_sec,
                 limits.warmups,
-                limits.repeats,
+                point.remaining,
                 retries,
                 limits.rss_poll_interval_sec,
                 limits.metric,
                 prune_on_timeout=limits.prune_on_timeout,
                 cpu=cpu,
             )
-            for rep, rec in enumerate(results, 1):
-                writer.emit_one(bench.name, params, rep, rec)
-                if prune and rec.status == "timeout":
-                    timed_out_by_series.setdefault(series, set()).add(key_val)
+            timed_out = writer.emit(bench.name, point, results)
+            if prune and timed_out:
+                timed_out_by_series.setdefault(series, set()).add(key_val)

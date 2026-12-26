@@ -13,6 +13,7 @@ from .grid import expand_grid
 from .parallel import _run_parallel
 from .provenance import write_provenance
 from .result import ResultWriter, TrialCallback
+from .resume import ReuseCallback, Sweep, config_fingerprint, load_sweep
 from .serial import _run_serial
 
 
@@ -59,13 +60,20 @@ def run_benchmarks(
     retries: int = 0,
     on_trial: TrialCallback | None = None,
     append: bool = False,
+    resume: bool = False,
+    on_reuse: ReuseCallback | None = None,
 ) -> None:
     """Run all benchmarks and write one JSON record per trial to `out_path`.
 
     Args:
         on_trial: Optional callback(bench_name, params, rep, total_reps, result)
-                  called after each trial for progress reporting.
+                  called after each newly recorded trial.
+        resume: Validate the existing sweep and run only missing repetitions.
+        on_reuse: Optional callback(result) for each valid prior record read
+                  during resume, so callers can include it in their totals.
     """
+    if append and resume:
+        raise ValueError("--append and --resume are mutually exclusive.")
     workers = cfg.limits.workers
     points = expand_grid(cfg.grid)
     if cfg.limits.shuffle:
@@ -73,8 +81,17 @@ def run_benchmarks(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cpu = cfg.pin_cpu if pinning_problem(cfg) is None else None
 
-    write_provenance(out_path.parent, seed=seed, workers=workers, append=append)
+    fingerprint = config_fingerprint(cfg, seed, retries)
+    sweep = load_sweep(cfg, out_path, points, fingerprint, retries, on_reuse) if resume else Sweep()
+    if resume and sum(sweep.counts.values()) == len(cfg.benchmarks) * len(points) * cfg.limits.repeats:
+        return
 
+    write_provenance(
+        out_path.parent, seed=seed, workers=workers, append=append, run_id=sweep.run_id,
+        config_sha256=fingerprint, resumed_from=sweep.provenance,
+    )
+
+    append = append or resume
     with out_path.open("a" if append else "w", encoding="utf-8") as handle, _runner_off_cpu(cpu):
         # A JSONL file may end directly after its last object. Keep that
         # record and the first new one on separate lines, even for UTF-8.
@@ -83,7 +100,7 @@ def run_benchmarks(
                 existing.seek(-1, os.SEEK_END)
                 if existing.read(1) != b"\n":
                     handle.write("\n")
-        writer = ResultWriter(handle, cfg.limits.repeats, on_trial)
+        writer = ResultWriter(handle, cfg.limits.repeats, on_trial, sweep)
         if workers == 1:
             _run_serial(cfg, writer, points, retries, cpu)
         else:

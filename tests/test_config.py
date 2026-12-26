@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import textwrap
 from pathlib import Path
 
@@ -187,6 +188,23 @@ def test_internal_column_names_are_reserved(tmp_path: Path, axis: str):
     p = _config(tmp_path, f"benchmarks: [{{name: b, cmd: echo}}]\ngrid: {{{axis}: [1]}}")
     with pytest.raises(ValueError, match="reserved"):
         load_config(p)
+
+
+def test_checkpoint_metadata_does_not_shadow_existing_axis_names(tmp_path: Path):
+    from tembench.summarize import summarize_runs, trial_frame
+
+    cfg = load_config(_config(tmp_path, """benchmarks: [{name: demo, cmd: "echo {rep} {point_index} {run_id}"}]
+grid: {rep: [9], point_index: [30], run_id: [sample]}
+"""))
+    params = {k: values[0] for k, values in cfg.grid.items()}
+    row = dict(bench="demo", status="ok", wall_ms=2, params=params, rep=1, point_index=0, run_id="checkpoint")
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text(json.dumps(row), encoding="utf-8")
+    summary = summarize_runs(runs)
+    for key, value in params.items():
+        assert summary.at[0, key] == value
+        frame, keys = trial_frame(runs, extra_metric=key)
+        assert key in keys and frame.at[0, key] == value
 
 
 def test_yaml_merges_can_still_override_defaults(tmp_path: Path):
