@@ -202,7 +202,7 @@ def test_parallel_dispatch_is_bounded_and_handles_a_broken_pool(tmp_path: Path, 
     counts_at_emit: list[int] = []
 
     class ImmediateExecutor:
-        def __init__(self, max_workers):
+        def __init__(self, max_workers, mp_context=None):
             pass
 
         def __enter__(self):

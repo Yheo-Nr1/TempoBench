@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
+
+import __main__
 
 from ..config import Config
 from .grid import _run_grid_point, error_records
@@ -25,7 +29,20 @@ def _run_parallel(
     inputs of its series; it only ends that point's own repetitions.
     """
     limits = cfg.limits
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    # Forking the CLI can inherit locks held by progress or native library
+    # threads. Spawn fresh Linux workers when the main module is importable.
+    # Preserve the platform bootstrap for interactive and frozen applications.
+    main_file = getattr(__main__, "__file__", None)
+    context = None
+    if (
+        sys.platform == "linux"
+        and main_file
+        and not main_file.startswith("<")
+        and not getattr(sys, "frozen", False)
+        and "__compiled__" not in globals()
+    ):
+        context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
         for bench in cfg.benchmarks:
             build_error = build_once(bench)
             if build_error:
