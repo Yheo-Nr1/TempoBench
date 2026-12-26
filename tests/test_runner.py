@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import Future
 from concurrent.futures import ProcessPoolExecutor as RealProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import tembench.runner.parallel as parallel_mod
@@ -129,6 +131,19 @@ def test_run_benchmarks_append_mode(tmp_path: Path):
     assert len(lines) == 2
 
 
+def test_appending_preserves_existing_record_without_final_newline(tmp_path: Path):
+    cfg = Config(
+        benchmarks=[Benchmark(name="new", cmd="{python} -V")],
+        grid={},
+        limits=Limits(warmups=0, repeats=1),
+    )
+    out = tmp_path / "runs.jsonl"
+    out.write_text('{"bench": "précédent"}', encoding="utf-8")
+    run_benchmarks(cfg, out, append=True)
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["bench"] for line in lines] == ["précédent", "new"]
+
+
 # ---------- parallel execution tests ----------
 
 
@@ -180,6 +195,43 @@ def test_run_benchmarks_parallel_repeats(tmp_path: Path):
     run_benchmarks(cfg, out, seed=0)
     lines = out.read_text().strip().split("\n")
     assert len(lines) == 3
+
+
+def test_parallel_dispatch_is_bounded_and_handles_a_broken_pool(tmp_path: Path, monkeypatch):
+    submitted = 0
+    counts_at_emit: list[int] = []
+
+    class ImmediateExecutor:
+        def __init__(self, max_workers, mp_context=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, fn, bench, params, *args):
+            nonlocal submitted
+            submitted += 1
+            if submitted > 6:
+                raise BrokenProcessPool("worker crashed")
+            future: Future[list[TrialResult]] = Future()
+            future.set_result([TrialResult(ts="now", status="ok", params=params)])
+            return future
+
+    monkeypatch.setattr(parallel_mod, "ProcessPoolExecutor", ImmediateExecutor)
+    cfg = Config(
+        benchmarks=[Benchmark(name="many", cmd="echo {n}")],
+        grid={"n": list(range(20))},
+        limits=Limits(workers=2, warmups=0, repeats=1, shuffle=False),
+    )
+    out = tmp_path / "runs.jsonl"
+    run_benchmarks(cfg, out, on_trial=lambda *args: counts_at_emit.append(submitted))
+    assert counts_at_emit[0] <= 2 * cfg.limits.workers
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sorted(r["params"]["n"] for r in records) == list(range(20))
+    assert sum(r["status"] == "error" for r in records) == 14
 
 
 def test_run_benchmarks_prune_on_timeout_fires_skip_callbacks(tmp_path: Path):

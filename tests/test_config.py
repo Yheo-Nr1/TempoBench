@@ -100,6 +100,8 @@ def test_load_config_rejects_empty_grid_axis(tmp_path: Path):
         ("warmups: -1", "limits.warmups must not be negative"),
         ("workers: 0", "limits.workers must be at least 1"),
         ("timeout_sec: 0", "limits.timeout_sec must be positive"),
+        ("timeout_sec: .nan", "limits.timeout_sec must be positive and finite"),
+        ("rss_poll_interval_sec: .inf", "limits.rss_poll_interval_sec must be positive and finite"),
     ],
 )
 def test_load_config_rejects_unusable_limits(tmp_path: Path, limits: str, message: str):
@@ -152,6 +154,17 @@ def test_limits_defaults():
         ("grid:\n  metric: [a]\n", "reserved"),
         ("grid:\n  n: [[1, 2], [3]]\n", "numbers or strings"),
         ("grid:\n  n: [1, 'big']\nlimits:\n  growth_key: 3\n", "growth_key"),
+        ("grid: {n: [1, .nan]}", "must be finite"),
+        ("grid: {n: [null]}", "numbers or strings"),
+        ("grid: {n: [on, off]}", "quote a value"),
+        ("grid: {true: [1]}", "keys must be strings"),
+        ("grid: {'': [1]}", "must not be blank"),
+        ("limits: []", "limits must be a mapping"),
+        ("limts: {timeout_sec: 1}", "unknown top-level key"),
+        ("pin_cpu: -1", "pin_cpu"),
+        ("grid: {n: [1], n: [2]}", "line 4: duplicate YAML key 'n'"),
+        ("limits: {repeats: 1, repeats: 5}", "duplicate YAML key 'repeats'"),
+        ("grid: {}\ngrid: {n: [1]}", "line 5: duplicate YAML key 'grid'"),
     ],
 )
 def test_nonsense_is_rejected_with_a_clear_message(tmp_path: Path, body: str, message: str):
@@ -167,6 +180,44 @@ def test_empty_grid_and_limits_sections_mean_defaults(tmp_path: Path):
     cfg = load_config(p)
     assert cfg.grid == {}
     assert cfg.limits.repeats == 3
+
+
+@pytest.mark.parametrize("axis", ["_tembench_point", "_series_label", "_series", "_group_all", "retried"])
+def test_internal_column_names_are_reserved(tmp_path: Path, axis: str):
+    p = _config(tmp_path, f"benchmarks: [{{name: b, cmd: echo}}]\ngrid: {{{axis}: [1]}}")
+    with pytest.raises(ValueError, match="reserved"):
+        load_config(p)
+
+
+def test_yaml_merges_can_still_override_defaults(tmp_path: Path):
+    p = _config(tmp_path, """benchmarks:
+  - &defaults {name: first, cmd: echo, env: {THREADS: 2}}
+  - {<<: *defaults, name: second}
+""")
+    assert load_config(p).benchmarks[1] == Benchmark(name="second", cmd="echo", env={"THREADS": "2"})
+
+
+@pytest.mark.parametrize(
+    "setting, message",
+    [
+        ("env: []", "env must be a mapping"),
+        ("env: {'': 'foo'}", "invalid env key"),
+        ("env: {'A=B': 1}", "invalid env key"),
+        (r'env: {"A\0": 1}', "invalid env key"),
+        (r'env: {A: "a\0b"}', "env.A contains a NUL"),
+        (r'build: "echo \0"', "build contains a NUL"),
+        (r'workdir: "dir\0"', "workdir contains a NUL"),
+    ],
+)
+def test_validate_subprocess_inputs_before_build(tmp_path: Path, setting: str, message: str):
+    p = _config(tmp_path, f"benchmarks:\n  - name: b\n    cmd: echo\n    {setting}\n")
+    with pytest.raises(ValueError, match=message):
+        load_config(p)
+
+
+def test_benchmarks_must_be_a_sequence(tmp_path: Path):
+    with pytest.raises(ValueError, match="benchmarks must be a list"):
+        load_config(_config(tmp_path, "benchmarks: 7"))
 
 
 def test_env_values_become_strings(tmp_path: Path):
@@ -187,6 +238,11 @@ def _config(tmp_path: Path, text: str) -> Path:
         ("echo {n:05d}", "n: [1, 'big']"),  # format spec unsuited to one value
         ("echo {}", "n: [1]"),  # positional field
         ("echo {n.real.nope}", "n: [1]"),
+        ("echo {n!s}", "n: [1]"),  # bypasses the placeholder's quoting
+        ("echo {n", "n: [1]"),
+        ("{program:raw}", "program: ['echo hi', '  ']"),
+        ("{program} -V", "program: [python, '']"),
+        ("echo {arg}", r'arg: [ok, "a\0b"]'),
     ],
 )
 def test_command_must_expand_at_every_grid_point(tmp_path: Path, cmd: str, grid: str):
@@ -200,6 +256,12 @@ def test_command_must_expand_at_every_grid_point(tmp_path: Path, cmd: str, grid:
 def test_builtin_placeholders_accept_raw(tmp_path: Path):
     p = _config(tmp_path, "benchmarks:\n  - name: b\n    cmd: '{python:raw} -V'\n")
     assert load_config(p).benchmarks[0].cmd == "{python:raw} -V"
+
+
+def test_nested_format_spec_checks_each_width(tmp_path: Path):
+    p = _config(tmp_path, "benchmarks: [{name: b, cmd: 'echo {n:0{width}d}'}]\ngrid: {n: [1], width: [2, bad]}")
+    with pytest.raises(ValueError, match="width.*bad"):
+        load_config(p)
 
 
 def test_duplicate_benchmark_names_are_rejected(tmp_path: Path):

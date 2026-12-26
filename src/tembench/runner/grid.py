@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
@@ -49,9 +50,28 @@ def _run_grid_point(
     prune_on_timeout: bool = False,
     cpu: int | None = None,
 ) -> list[TrialResult]:
+    """Collect a grid point for callers that need a batch, including pool workers."""
+    return list(_iter_grid_point(
+        bench, params, timeout, warmups, repeats, retries, poll_interval_sec,
+        metric, prune_on_timeout, cpu,
+    ))
+
+
+def _iter_grid_point(
+    bench: Benchmark,
+    params: dict[str, object],
+    timeout: float | None,
+    warmups: int,
+    repeats: int,
+    retries: int,
+    poll_interval_sec: float,
+    metric: str,
+    prune_on_timeout: bool,
+    cpu: int | None,
+) -> Iterator[TrialResult]:
     """Execute warmups + repeats for a single (bench, params) combination.
 
-    Returns exactly one record per repetition.  A repetition that fails is
+    Yield exactly one record per repetition.  A repetition that fails is
     re-run up to `retries` times and only its final attempt is kept, so a flaky
     trial that eventually succeeds is not reported as a failure.  With
     `prune_on_timeout`, a timeout ends the point: its remaining repetitions
@@ -59,7 +79,6 @@ def _run_grid_point(
     """
     cmd = format_cmd(bench.cmd, params)
     cwd = Path(bench.workdir) if bench.workdir else None
-    reps = repeats
 
     def launch() -> TrialResult:
         return run_once(cmd, bench.env, cwd, timeout, poll_interval_sec=poll_interval_sec, cpu=cpu)
@@ -67,27 +86,29 @@ def _run_grid_point(
     def context(rec: TrialResult) -> TrialResult:
         return rec.with_context(bench=bench.name, cmd=cmd, params=params, metric=metric)
 
-    def skipped(count: int) -> list[TrialResult]:
-        return [skipped_record(bench, params, metric) for _ in range(count)]
+    def skipped(count: int) -> Iterator[TrialResult]:
+        for _ in range(count):
+            yield skipped_record(bench, params, metric)
 
     for _ in range(warmups):
         warm = launch()
         if prune_on_timeout and warm.status == "timeout":
             # The warm-up is the observation that this point is too slow.
-            return [context(warm), *skipped(reps - 1)]
+            yield context(warm)
+            yield from skipped(repeats - 1)
+            return
 
-    results: list[TrialResult] = []
-    for _ in range(reps):
+    for rep in range(1, repeats + 1):
         for attempt in range(1, max(0, retries) + 2):
             rec = context(launch())
             if metric == "reported":
                 rec = _require_reported(rec)
             if rec.status == "ok":
                 break
-        results.append(dataclasses.replace(rec, attempts=attempt))
+        yield dataclasses.replace(rec, attempts=attempt)
         if prune_on_timeout and rec.status == "timeout":
-            return results + skipped(reps - len(results))
-    return results
+            yield from skipped(repeats - rep)
+            return
 
 
 def skipped_record(

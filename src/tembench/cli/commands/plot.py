@@ -10,14 +10,17 @@ from typing import Optional
 import pandas as pd
 import typer
 from rich.table import Table
+from rich.text import Text
 
 from ...plotting import fit_runtime, plot_runtime, save_chart
 from ...plotting._common import SINGLE_SERIES, default_series
+from ...plotting.save import chart_spec
 from ...summarize import TIME_COLUMN_PREFERENCE, preferred_time_column
 from ..app import (
     BENCH_OPTION,
     LOG_X_OPTION,
     LOG_Y_OPTION,
+    OFFLINE_OPTION,
     STRATEGY_OPTION,
     ComplexityStrategy,
     app,
@@ -62,7 +65,7 @@ def print_fits(fits: pd.DataFrame, by: list[str]) -> None:
         if rival and "ambiguous-class" in str(row.get("caveats", "")).split(","):
             klass = f"{klass} [dim]≈[/dim] {rival}"
         table.add_row(
-            *[str(row[c]) for c in keys],
+            *[Text(str(row[c])) for c in keys],
             klass,
             str(row["formula"]),
             f"[{style}]{confidence}[/{style}]",
@@ -111,6 +114,7 @@ def plot(
     complexity_strategy: ComplexityStrategy = STRATEGY_OPTION,
     log_x: Optional[bool] = LOG_X_OPTION,
     log_y: Optional[bool] = LOG_Y_OPTION,
+    offline: bool = OFFLINE_OPTION,
 ):
     """Create a runtime plot, with each series' fitted complexity class."""
     # Without a file to write, the chart JSON owns stdout, so nothing
@@ -165,10 +169,10 @@ def plot(
         fits=fits,
     )
     if out_html:
-        save_chart(chart, out_html, title=f"Runtime: {bench}" if bench else "Runtime", meta=str(summary))
+        save_chart(chart, out_html, title=f"Runtime: {bench}" if bench else "Runtime", meta=str(summary), offline=offline)
         print_artifact("Runtime plot", out_html)
     else:
-        json.dump(chart.to_dict(), sys.stdout)
+        json.dump(chart_spec(chart), sys.stdout)
     if no_fit:
         return
 

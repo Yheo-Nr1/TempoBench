@@ -340,3 +340,30 @@ def test_chart_pages_are_themed_and_responsive(tmp_path: Path):
     assert "localStorage" in head and "prefers-color-scheme" in head, "theme is set before first paint"
     assert '"width": "container"' in page
     assert 'id="tb-chart-dark"' in page and "tempobench:themechange" in page
+
+
+def test_boxplot_respects_wall_metric_and_keeps_raw_output_private(tmp_path: Path):
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text("".join(
+        json.dumps({
+            "bench": "b", "params": {"impl": "a", "n": 10, "dtype": dtype},
+            "status": "ok", "wall_ms": wall, "reported_ms": 1.0, "metric": "wall",
+            "cmd": "private_command", "stdout": "private_output", "stderr": "private_error",
+        }) + "\n"
+        for dtype, wall in [("int", 11.0), ("float", 15.0)]
+    ))
+    spec = plot_boxplot(runs).to_dict()
+    assert spec["encoding"]["y"]["field"] == "wall_ms"
+    assert spec["encoding"]["xOffset"]["field"] == SERIES_LABEL
+    rows = spec["datasets"][spec["data"]["name"]]
+    assert {row[SERIES_LABEL] for row in rows} == {"a · dtype=int", "a · dtype=float"}
+    assert "private_" not in json.dumps(spec)
+
+
+def test_large_charts_export_without_overriding_global_altair_settings(tmp_path: Path):
+    summary = _csv(tmp_path / "summary.csv", [{"n": n, "time_ms_median": n} for n in range(5001)])
+    output = tmp_path / "large.html"
+    previous = alt.data_transformers.options.copy()
+    save_chart(plot_runtime(summary, show_fit=False), output)
+    assert '"n": 5000' in output.read_text(encoding="utf-8")
+    assert alt.data_transformers.options == previous

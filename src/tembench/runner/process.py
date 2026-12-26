@@ -35,6 +35,10 @@ from .result import TrialResult, TrialStatus
 #: message; the self-reported timing is looked for in the whole of stdout.
 OUTPUT_TAIL_BYTES = 10000
 
+#: A timing marker is one short line. Limit reads even when a benchmark
+#: dumps a huge single line (e.g. JSON) without a terminating newline.
+MAX_MARKER_LINE_BYTES = 64 * 1024
+
 #: Descendants are looked for at most this often.  Finding them means scanning
 #: every process on the machine (~3 ms), and measuring them without counting
 #: shared pages twice means reading their page maps (~7 ms per GB), so doing
@@ -175,7 +179,7 @@ def _read_tail(handle: IO[bytes]) -> str:
     handle.seek(0, os.SEEK_END)
     size = handle.tell()
     handle.seek(max(0, size - OUTPUT_TAIL_BYTES))
-    data = handle.read()
+    data = handle.read(OUTPUT_TAIL_BYTES)
     if size > OUTPUT_TAIL_BYTES:
         # Do not start mid-character.
         data = data.lstrip(bytes(range(0x80, 0xC0)))
@@ -191,8 +195,18 @@ def _find_reported_ms(handle: IO[bytes]) -> float | None:
     """
     marker = MARKER_NAME.encode()
     handle.seek(0)
-    lines = [line for line in handle if marker in line]
-    return parse_reported_ms(b"".join(lines).decode("utf-8", errors="replace")) if lines else None
+    last = None
+    while line := handle.readline(MAX_MARKER_LINE_BYTES + 1):
+        if len(line) > MAX_MARKER_LINE_BYTES:
+            # Consume the rest of the line too. A suffix at a buffer boundary
+            # must never be mistaken for a marker on its own line.
+            while line and not line.endswith(b"\n"):
+                line = handle.readline(MAX_MARKER_LINE_BYTES)
+        elif marker in line:
+            value = parse_reported_ms(line.decode("utf-8", errors="replace"))
+            if value is not None:
+                last = value
+    return last
 
 
 @contextmanager
@@ -263,8 +277,15 @@ def run_once(
                         memory.sample(now)
                         # Never sleep past the deadline, however coarse the
                         # memory sampling is.
-                        wait = sleep_interval if deadline is None else min(sleep_interval, max(0.0, deadline - now))
+                        wait = sleep_interval
+                        if deadline is not None:
+                            wait = min(wait, max(0.0, deadline - time.perf_counter()))
                         if watcher.wait(wait):
+                            # The process may have exited late while we were
+                            # still sampling its descendants. Use its exit
+                            # timestamp, not the end of the sample.
+                            if deadline is not None and watcher.end is not None and watcher.end > deadline:
+                                status = "timeout"
                             break
                         if deadline is not None and time.perf_counter() >= deadline:
                             status = "timeout"
@@ -314,20 +335,23 @@ def build_once(bench: Benchmark) -> str | None:
     """
     if not bench.build:
         return None
-    try:
-        proc = subprocess.run(
-            bench.build,
-            shell=True,
-            check=False,
-            cwd=bench.workdir or None,
-            env={**os.environ, **bench.env},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-    except OSError as e:
-        return f"build step {bench.build!r} could not start: {e}"
-    if proc.returncode == 0:
-        return None
-    output = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    # A verbose compiler can produce many megabytes. Keep its diagnostics on
+    # disk as for trials, and read back only the tail on failure.
+    with tempfile.TemporaryFile() as log:
+        try:
+            proc = subprocess.run(
+                bench.build,
+                shell=True,
+                check=False,
+                cwd=bench.workdir or None,
+                env={**os.environ, **bench.env},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        except (OSError, ValueError) as e:
+            return f"build step {bench.build!r} could not start: {e}"
+        if proc.returncode == 0:
+            return None
+        output = _read_tail(log).strip().splitlines()
     last = output[-1].strip() if output else "no output"
     return f"build step {bench.build!r} failed (exit {proc.returncode}): {last}"

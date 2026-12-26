@@ -24,7 +24,7 @@ import re
 MARKER_NAME = "TEMPOBENCH_MS"
 
 _MARKER_RE = re.compile(
-    rf"^[^\S\n]*{MARKER_NAME}[^\S\n]*[:=]?[^\S\n]*"
+    rf"^[^\S\n]*{MARKER_NAME}(?:[^\S\n]*[:=][^\S\n]*|[^\S\n]+)"
     r"([0-9]+(?:\.[0-9]*)?(?:[eE][-+]?[0-9]+)?|\.[0-9]+(?:[eE][-+]?[0-9]+)?)"
     r"[^\S\n]*$",
     re.MULTILINE,
@@ -42,8 +42,9 @@ def parse_reported_ms(stdout: str | None) -> float | None:
 
     # The pattern only matches plain non-negative decimals, but one with enough
     # digits still overflows to inf.
-    for match in reversed(_MARKER_RE.findall(stdout)):
-        value = float(match)
+    last = None
+    for match in _MARKER_RE.finditer(stdout):
+        value = float(match.group(1))
         if math.isfinite(value):
-            return value
-    return None
+            last = value
+    return last

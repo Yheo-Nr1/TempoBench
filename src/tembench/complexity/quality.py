@@ -68,6 +68,7 @@ _NOTE_TEXT = {
     "outlier-dropped": "constant only after discarding one outlying reading",
     "non-positive-timings": "some durations are zero or negative — below the "
     "timer's resolution?",
+    "mixed-time-sources": "the series mixes wall-clock and self-reported durations across input sizes",
     "thin-samples": f"fewer than {MIN_SAMPLES} trials per input size",
     "unstable-timings": "repeated trials disagree by more than "
     f"{MAX_RELATIVE_SPREAD:.0%} of the median — was the machine busy?",
@@ -145,6 +146,7 @@ def assess_fit(
     dropped_outlier: bool = False,
     min_samples: float | None = None,
     max_relative_spread: float | None = None,
+    mixed_time_sources: bool = False,
 ) -> FitQuality:
     """Rate how well the measurements support the class that was selected.
 
@@ -224,6 +226,9 @@ def assess_fit(
     # smooth curve while every point behind them is unrepeatable.
     if max_relative_spread is not None and max_relative_spread > MAX_RELATIVE_SPREAD:
         notes.append("unstable-timings")
+
+    if mixed_time_sources:
+        notes.append("mixed-time-sources")
 
     if not notes:
         confidence = "high"

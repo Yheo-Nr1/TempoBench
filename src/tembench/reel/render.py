@@ -61,6 +61,7 @@ CAVEAT_SHORT = {
     "exponent-mismatch": "between two classes",
     "single-point-growth": "growth in one reading",
     "outlier-dropped": "outlier dropped",
+    "mixed-time-sources": "mixed timing sources",
     "non-positive-timings": "below timer resolution",
     "thin-samples": "few runs per size",
     "unstable-timings": "noisy runs",
@@ -393,8 +394,8 @@ class Reel:
             if abs(spots[k][1] - spots[k - 1][1]) < 0.3:
                 spots[k][2] = max(spots[k][2], spots[k - 1][2] + 0.065)
         placed = [(0.0, 0.0)] * len(spots)
-        for i, ax_x, ax_y in spots:
-            placed[int(i)] = (min(ax_x, 0.97), min(ax_y + 0.065, 0.96))
+        for index, ax_x, ax_y in spots:
+            placed[int(index)] = (min(ax_x, 0.97), min(ax_y + 0.065, 0.96))
         return placed
 
     def _schedule_trials(self) -> None:

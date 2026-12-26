@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, cast
+from typing import List
 
 import pandas as pd
+
+from .config import RESERVED_AXIS_NAMES
 
 #: Column holding the duration that summaries, plots and complexity fits use.
 TIME_COL = "time_ms"
@@ -24,6 +28,15 @@ TIME_COLUMN_PREFERENCE = (
 )
 
 
+def read_summary_csv(path: Path) -> pd.DataFrame:
+    """Read CSV without turning labels like "NA", "null" or "None" into missing keys.
+
+    TempoBench writes unavailable measurements as empty cells. Benchmark
+    names are always text, even when a name consists only of digits.
+    """
+    return pd.read_csv(path, keep_default_na=False, na_values=[""], dtype={"bench": str})
+
+
 def preferred_time_column(columns) -> str | None:
     """Return the best available duration column, or None if there is none."""
     available = set(columns)
@@ -35,7 +48,7 @@ def preferred_time_column(columns) -> str | None:
 METRIC_SUFFIXES = ("_median", "_mean", "_count", "_p10", "_p90")
 #: Bare columns that describe a result rather than identify a grid point.
 NON_KEY_COLUMNS = frozenset(
-    {TIME_SOURCE_COL, "ok", "failed", "timeout", "error", "skipped"}
+    {TIME_SOURCE_COL, "ok", "failed", "timeout", "error", "skipped", "retried"}
 )
 
 
@@ -118,55 +131,115 @@ def infer_series_column(df: pd.DataFrame, x: str | None) -> str | None:
     return min(pool, key=lambda c: df[c].nunique(dropna=True))
 
 
-def read_jsonl(path: Path) -> List[dict]:
-    rows = []
-    with Path(path).open(encoding="utf-8") as f:
-        for line in f:
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
+@dataclass
+class ReadDiagnostics:
+    """Track damaged records without keeping a second copy of the input."""
+
+    skipped: int = 0
+    first_bad_line: int | None = None
+
+    def message(self) -> str:
+        return f"Skipped {self.skipped} malformed record(s), first at line {self.first_bad_line}."
+
+
+def iter_jsonl(path: Path, diagnostics: ReadDiagnostics | None = None) -> Iterator[dict]:
+    """Yield intact trial records, including those after a damaged line."""
+    with Path(path).open("rb") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
                 continue
-    return rows
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                row = None
+            if isinstance(row, dict):
+                params = row.get("params", {})
+                if (
+                    isinstance(params, dict)
+                    and not RESERVED_AXIS_NAMES.intersection(params)
+                    and all(not k.endswith(METRIC_SUFFIXES) and not isinstance(v, (list, dict)) for k, v in params.items())
+                    and isinstance(row.get("status", "ok"), str)
+                    and row.get("status", "ok") in {"ok", "failed", "error", "skipped", "timeout", "retried"}
+                    and not isinstance(row.get("bench"), (list, dict))
+                ):
+                    yield row
+                    continue
+            if diagnostics is not None:
+                diagnostics.skipped += 1
+                if diagnostics.first_bad_line is None:
+                    diagnostics.first_bad_line = number
 
 
-def _add_canonical_time(ok: pd.DataFrame, group_cols: List[str]) -> pd.DataFrame:
+def read_jsonl(path: Path) -> List[dict]:
+    """Return all valid records. Use iter_jsonl for a streaming reader."""
+    return list(iter_jsonl(path))
+
+
+def trial_frame(
+    path: Path,
+    *,
+    successes_only: bool = False,
+    bench: str | None = None,
+    extra_metric: str | None = None,
+    diagnostics: ReadDiagnostics | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Project trials onto grid keys and measurements before loading into pandas.
+
+    Command lines and output tails can dwarf the measurements. They belong
+    neither in an aggregate nor in the data embedded in a shared dashboard.
+    """
+    fields = ["bench", "status", "metric", "wall_ms", "reported_ms", "peak_rss_mb"]
+    if extra_metric and extra_metric not in fields:
+        fields.append(extra_metric)
+    keys: dict[str, None] = {}
+    records = []
+    for row in iter_jsonl(path, diagnostics):
+        if successes_only and row.get("status") != "ok":
+            continue
+        if bench is not None and str(row.get("bench")) != bench:
+            continue
+        params = row.get("params", {})
+        for key in params:
+            keys[key] = None
+        record = {**params, **{c: row[c] for c in fields if c in row}}
+        for field in ("wall_ms", "reported_ms", "peak_rss_mb"):
+            if isinstance(record.get(field), bool):
+                record[field] = None
+        records.append(record)
+
+    df = pd.DataFrame.from_records(records)
+    for col in ("wall_ms", "reported_ms", "peak_rss_mb"):
+        if col in df:
+            values = pd.to_numeric(df[col], errors="coerce")
+            df[col] = values.where((values >= 0) & (values < float("inf")))
+    group_cols = (["bench"] if "bench" in df else []) + list(keys)
+    return df, group_cols
+
+
+def with_canonical_time(ok: pd.DataFrame, group_cols: List[str]) -> pd.DataFrame:
     """Attach the canonical duration column and record which metric it came from.
 
     A command may time its own hot section and print a ``TEMPOBENCH_MS`` marker,
     which excludes process startup from the measurement.  That reading is
-    preferred, but only for groups where *every* trial supplied one — silently
-    mixing self-reported and wall-clock durations inside a series would put a
-    step into the curve that no algorithm produces.
+    preferred only when every successful trial at the grid point supplied
+    one. The fit separately checks for changes of source across input sizes.
     """
-    ok = ok.copy()
-    has_wall = "wall_ms" in ok.columns
-    has_reported = "reported_ms" in ok.columns
-
-    if not has_wall and not has_reported:
-        ok[TIME_COL] = float("nan")
-        ok[TIME_SOURCE_COL] = "wall"
-        return ok
-
-    wall = (
-        pd.to_numeric(ok["wall_ms"], errors="coerce")
-        if has_wall
-        else pd.Series(float("nan"), index=ok.index)
-    )
-    if not has_reported or ok.empty:
+    ok = ok.copy(deep=False)
+    wall = ok.get("wall_ms", pd.Series(float("nan"), index=ok.index))
+    if "reported_ms" not in ok or ok.empty:
         ok[TIME_COL] = wall
         ok[TIME_SOURCE_COL] = "wall"
         return ok
 
-    reported = pd.to_numeric(ok["reported_ms"], errors="coerce")
+    reported = ok["reported_ms"]
     if "metric" in ok.columns:
         # `limits.metric: wall` is the user saying not to trust the marker;
         # the reading is still kept in runs.jsonl, just not used.
         reported = reported.where(ok["metric"] != "wall")
-    complete = (
-        reported.notna()
-        .groupby([ok[c] for c in group_cols], dropna=False)
-        .transform("all")
-    )
+    if group_cols:
+        complete = reported.notna().groupby([ok[c] for c in group_cols], dropna=False).transform("all")
+    else:
+        complete = pd.Series(reported.notna().all(), index=ok.index)
     ok[TIME_COL] = reported.where(complete, wall)
     ok[TIME_SOURCE_COL] = complete.map({True: "reported", False: "wall"})
     return ok
@@ -181,28 +254,18 @@ def _drop_outliers(ok: pd.DataFrame, group_cols: List[str]) -> pd.DataFrame:
     if ok.empty or TIME_COL not in ok.columns or not group_cols:
         return ok
     gb = ok.groupby(group_cols, dropna=False)[TIME_COL]
-    q1 = gb.transform(lambda s: s.quantile(0.25))
-    q3 = gb.transform(lambda s: s.quantile(0.75))
+    q1 = gb.transform("quantile", q=0.25)
+    q3 = gb.transform("quantile", q=0.75)
     iqr = q3 - q1
     return ok[(ok[TIME_COL] >= q1 - 1.5 * iqr) & (ok[TIME_COL] <= q3 + 1.5 * iqr)]
 
 
-def summarize_runs(path: Path, include_outliers: bool = False) -> pd.DataFrame:
-    rows = read_jsonl(path)
-    if not rows:
+def summarize_runs(
+    path: Path, include_outliers: bool = False, *, diagnostics: ReadDiagnostics | None = None
+) -> pd.DataFrame:
+    df, group_cols = trial_frame(path, diagnostics=diagnostics)
+    if df.empty:
         return pd.DataFrame()
-    df = pd.DataFrame(rows)
-    param_cols: List[str] = []
-    # explode params dict to columns
-    if "params" in df.columns:
-        params_records = cast(List[dict[str, Any]], df["params"].tolist())
-        params_df = pd.json_normalize(params_records)
-        param_cols = list(params_df.columns)
-        df = pd.concat([df.drop(columns=["params"]), params_df], axis=1)
-
-    # focus on bench + actual grid keys for medians and counts
-    group_cols = [c for c in ["bench"] if c in df.columns]
-    group_cols.extend(c for c in param_cols if c in df.columns and c not in group_cols)
     if not group_cols:
         df = df.assign(_group_all="all")
         group_cols = ["_group_all"]
@@ -217,31 +280,26 @@ def summarize_runs(path: Path, include_outliers: bool = False) -> pd.DataFrame:
     df = df.assign(**{_GROUP_ID: gid})
 
     ok = df[df["status"] == "ok"] if "status" in df.columns else df
-    ok = _add_canonical_time(ok, [_GROUP_ID])
+    ok = with_canonical_time(ok, [_GROUP_ID])
     if not include_outliers:
         ok = _drop_outliers(ok, [_GROUP_ID])
 
-    def p10(s: pd.Series) -> float:
-        return float(s.quantile(0.1))
-
-    def p90(s: pd.Series) -> float:
-        return float(s.quantile(0.9))
-
-    p10.__name__ = "p10"
-    p90.__name__ = "p90"
-
-    agg: dict[str, Any] = {
-        TIME_COL: ["median", "mean", "count", p10, p90],
-        "wall_ms": ["median", "mean", "count", p10, p90],
-        "peak_rss_mb": ["median", "mean"],
-    }
-    agg = {col: how for col, how in agg.items() if col in ok.columns}
-    stats = ok.groupby(_GROUP_ID).agg(cast(Any, agg))
-    flat_columns = cast(Any, stats.columns).to_flat_index()
-    stats.columns = ["_".join(col) for col in flat_columns]
-
-    if TIME_SOURCE_COL in ok.columns:
-        stats[TIME_SOURCE_COL] = ok.groupby(_GROUP_ID)[TIME_SOURCE_COL].first()
+    # Use pandas' grouped reductions rather than a Python callback for each
+    # percentile at each grid point. Preserve the existing CSV column order.
+    grouped = ok.groupby(_GROUP_ID)
+    columns = {}
+    for col in (TIME_COL, "wall_ms", "peak_rss_mb"):
+        if col not in ok:
+            continue
+        metric = grouped[col]
+        columns[f"{col}_median"] = metric.median()
+        columns[f"{col}_mean"] = metric.mean()
+        if col != "peak_rss_mb":
+            columns[f"{col}_count"] = metric.count()
+            columns[f"{col}_p10"] = metric.quantile(0.1)
+            columns[f"{col}_p90"] = metric.quantile(0.9)
+    columns[TIME_SOURCE_COL] = grouped[TIME_SOURCE_COL].first()
+    stats = pd.DataFrame(columns)
 
     # Every grid point that was attempted gets a row, even one where no trial
     # succeeded.  Dropping it would make a point that stopped working look like

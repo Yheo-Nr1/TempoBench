@@ -12,6 +12,7 @@ from ...plotting._common import default_series
 from ...summarize import TIME_COLUMN_PREFERENCE, preferred_time_column
 from ..app import (
     BENCH_OPTION,
+    OFFLINE_OPTION,
     app,
     fail,
     load_summary,
@@ -45,6 +46,7 @@ def heatmap(
         "--log-color/--no-log-color",
         help="Log or linear colour scale (default: log when values span more than 30x)",
     ),
+    offline: bool = OFFLINE_OPTION,
 ):
     """Generate a performance heatmap from summary data."""
     df = select_bench(load_summary(summary), bench)
@@ -67,5 +69,5 @@ def heatmap(
     print_heading("Heatmap", summary=summary, value=value)
     print_axes(x, y, explicit_axes, series_flag="--y")
     chart = plot_heatmap(df, x=x, y=y, value=value, log_color=log_color)
-    save_chart(chart, output, title=f"Heatmap: {bench}" if bench else "Heatmap", meta=str(summary))
+    save_chart(chart, output, title=f"Heatmap: {bench}" if bench else "Heatmap", meta=str(summary), offline=offline)
     print_artifact("Heatmap", output)

@@ -28,6 +28,12 @@ def responsive(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
     )
 
 
+def chart_spec(chart: alt.TopLevelMixin) -> dict:
+    """Embed a complete sweep, even when it exceeds Altair's notebook row cap."""
+    with alt.data_transformers.enable("default", max_rows=None):
+        return chart.to_dict()
+
+
 def chart_sections(charts: Sequence[alt.TopLevelMixin], start: int = 0) -> tuple[str, list[dict]]:
     """Page sections holding `charts`, and the specs to render into them.
 
@@ -39,24 +45,24 @@ def chart_sections(charts: Sequence[alt.TopLevelMixin], start: int = 0) -> tuple
         sections.append(
             f'<section class="section chart-section">{chart_slot(i, is_wide(chart))}</section>'
         )
-        specs.append(responsive(chart).to_dict())
+        specs.append(chart_spec(responsive(chart)))
     return "\n".join(sections), specs
 
 
 def chart_page(
-    charts: Sequence[alt.TopLevelMixin], title: str, kind: str = "Chart", meta: str = ""
+    charts: Sequence[alt.TopLevelMixin], title: str, kind: str = "Chart", meta: str = "", *, offline: bool = False
 ) -> str:
     """A standalone HTML page rendering `charts`, safe for any data they hold.
 
     `meta` is plain text shown under the title.
     """
     body, specs = chart_sections(charts)
-    return render_page(title=title, kind=kind, meta=html.escape(meta), body=body, specs=specs)
+    return render_page(title=title, kind=kind, meta=html.escape(meta), body=body, specs=specs, offline=offline)
 
 
-def chart_html(chart: alt.TopLevelMixin, title: str = "TempoBench chart") -> str:
+def chart_html(chart: alt.TopLevelMixin, title: str = "TempoBench chart", *, offline: bool = False) -> str:
     """A standalone HTML page rendering `chart`."""
-    return chart_page([chart], title)
+    return chart_page([chart], title, offline=offline)
 
 
 def save_chart(
@@ -65,9 +71,11 @@ def save_chart(
     title: str = "TempoBench chart",
     kind: str = "Chart",
     meta: str = "",
+    *,
+    offline: bool = False,
 ) -> str:
     """Write `chart` (or several, one per section) as a standalone HTML page."""
     charts = [chart] if isinstance(chart, alt.TopLevelMixin) else list(chart)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(chart_page(charts, title, kind, meta), encoding="utf-8")
+    output_path.write_text(chart_page(charts, title, kind, meta, offline=offline), encoding="utf-8")
     return str(output_path)

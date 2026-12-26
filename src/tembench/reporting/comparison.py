@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import html
+import math
 from pathlib import Path
 from typing import Optional, cast
 
 import pandas as pd
 
 from .. import PROJECT_URL
-from ..summarize import TIME_COLUMN_PREFERENCE, TIME_SOURCE_COL, grid_columns
+from ..summarize import TIME_COLUMN_PREFERENCE, TIME_SOURCE_COL, grid_columns, read_summary_csv
 from ..system import get_system_info
 from .formatting import (
     _fmt_val,
+    _sort_value,
     _stat_card,
     _table_html,
     column_label,
@@ -46,11 +48,29 @@ PROBLEM_EXPLANATIONS = {
     NO_TIMING: "the current run has a row, but no trial succeeded: every one failed, "
     "timed out or was skipped.",
     SOURCE_CHANGED: "one side self-reported its duration and the other measured wall "
-    "clock, and there is no wall-clock column to compare on instead.",
+    "clock, and the two summaries do not both give a wall time for this point.",
 }
 
-#: Suffixes of the per-metric columns `compare_summaries` adds.
+_MEMORY_METRICS = ("peak_rss_mb_median", "peak_rss_mb_mean")
 METRIC_SUFFIXES = ("_current", "_baseline", "_delta", "_delta_pct", "_regression")
+_RESULT_COLUMNS = {
+    f"{metric}{suffix}"
+    for metric in (*TIME_COLUMN_PREFERENCE, *_MEMORY_METRICS)
+    for suffix in METRIC_SUFFIXES
+} | {"problem", "compared_on"}
+
+
+def _validate_threshold(threshold_pct: float) -> None:
+    if not math.isfinite(threshold_pct) or threshold_pct < 0:
+        raise ValueError("The regression threshold must be a finite, non-negative percentage.")
+
+
+def _measurement(values: pd.Series) -> pd.Series:
+    """Keep absent measurements distinct from malformed or impossible values."""
+    numbers = pd.to_numeric(values, errors="coerce").astype(float)
+    if (values.notna() & ~numbers.between(0, float("inf"), inclusive="left")).any():
+        raise ValueError(f"{values.name} must contain finite, non-negative numbers or empty cells.")
+    return numbers
 
 
 def compare_summaries(
@@ -58,18 +78,40 @@ def compare_summaries(
     baseline_csv: Path | pd.DataFrame,
     threshold_pct: float = 5.0,
 ) -> pd.DataFrame:
-    """Compare current results against a baseline."""
-    current = current_csv if isinstance(current_csv, pd.DataFrame) else pd.read_csv(current_csv)
+    """Compare results on shared grid columns that uniquely identify each point."""
+    _validate_threshold(threshold_pct)
+    current = current_csv if isinstance(current_csv, pd.DataFrame) else read_summary_csv(current_csv)
     baseline = (
-        baseline_csv if isinstance(baseline_csv, pd.DataFrame) else pd.read_csv(baseline_csv)
+        baseline_csv if isinstance(baseline_csv, pd.DataFrame) else read_summary_csv(baseline_csv)
     )
 
     group_cols = _key_columns(current, baseline)
     if not group_cols:
         return pd.DataFrame()
+    conflicts = _RESULT_COLUMNS.intersection(group_cols)
+    if conflicts:
+        raise ValueError(f"Grid columns conflict with comparison output: {', '.join(sorted(conflicts))}.")
+    for name, summary in (("current", current), ("baseline", baseline)):
+        if summary.duplicated(group_cols).any():
+            raise ValueError(
+                f"The shared grid columns ({', '.join(group_cols)}) do not uniquely identify "
+                f"rows in the {name} summary. Use matching grid axes and one row per point."
+            )
 
-    merged = current.merge(
-        baseline,
+    # Only one duration decides pass/fail.  A summary can carry both a
+    # self-reported and a wall-clock family, and wall clock includes process
+    # startup — letting it raise regressions too would both double-count and
+    # turn ordinary startup jitter into failures.
+    comparable = [m for m in TIME_COLUMN_PREFERENCE if m in current and m in baseline]
+    if not comparable:
+        return pd.DataFrame()
+    decisive = comparable[0]
+    memory = [m for m in _MEMORY_METRICS if m in current and m in baseline]
+    shared = [*group_cols, *comparable, *memory]
+    if TIME_SOURCE_COL in current and TIME_SOURCE_COL in baseline:
+        shared.append(TIME_SOURCE_COL)
+    merged = current[shared].merge(
+        baseline[shared],
         on=group_cols,
         suffixes=("_current", "_baseline"),
         how="outer",
@@ -77,49 +119,49 @@ def compare_summaries(
     )
     result_cols = list(group_cols)
 
-    # Only one duration decides pass/fail.  A summary can carry both a
-    # self-reported and a wall-clock family, and wall clock includes process
-    # startup — letting it raise regressions too would both double-count and
-    # turn ordinary startup jitter into failures.
-    comparable = [
-        m
-        for m in TIME_COLUMN_PREFERENCE
-        if f"{m}_current" in merged.columns and f"{m}_baseline" in merged.columns
-    ]
-    if not comparable:
-        return pd.DataFrame()
-    decisive = comparable[0]
-
     # A row whose canonical duration came from different sources on the two
     # sides (one self-reported, one wall clock) cannot be compared on it: the
     # gap would be process startup, not a change in the code.  Such rows fall
-    # back to wall clock, which both sides always have.
+    # back to wall clock if both sides measured it.
     source_cols = (f"{TIME_SOURCE_COL}_current", f"{TIME_SOURCE_COL}_baseline")
-    switched = pd.Series(False, index=merged.index)
-    if all(c in merged.columns for c in source_cols):
-        switched = (
+    source_changed = pd.Series(False, index=merged.index)
+    if TIME_SOURCE_COL in shared:
+        source_changed = (
             merged[source_cols[0]].notna()
             & merged[source_cols[1]].notna()
             & (merged[source_cols[0]] != merged[source_cols[1]])
         )
 
-    for metric in comparable:
+    for metric in [*comparable, *memory]:
         curr_col, base_col = f"{metric}_current", f"{metric}_baseline"
+        merged[curr_col] = _measurement(merged[curr_col])
+        merged[base_col] = _measurement(merged[base_col])
         delta = merged[curr_col] - merged[base_col]
-        delta_pct = (delta / merged[base_col] * 100).round(2)
-        if metric == decisive and metric.startswith("time_ms"):
-            delta = delta.mask(switched)
-            delta_pct = delta_pct.mask(switched)
+        # A percentage relative to zero is undefined. Keep the absolute change
+        # so the verdict can still distinguish a slowdown from a tie.
+        delta_pct = delta / merged[base_col].replace(0, float("nan")) * 100
+        if metric.startswith("time_ms"):
+            delta = delta.mask(source_changed)
+            delta_pct = delta_pct.mask(source_changed)
         merged[f"{metric}_delta"] = delta
         merged[f"{metric}_delta_pct"] = delta_pct
         result_cols.extend([curr_col, base_col, f"{metric}_delta", f"{metric}_delta_pct"])
 
-    verdict_pct = merged[f"{decisive}_delta_pct"]
-    wall_pct = "wall_ms_median_delta_pct"
-    if switched.any() and wall_pct in merged.columns:
-        verdict_pct = verdict_pct.where(~switched, merged[wall_pct])
+    wall_metric = decisive.replace("time_ms", "wall_ms")
+    # A wall-only comparison already uses the same source on both sides.
+    switched = source_changed & (wall_metric != decisive)
+    use_wall = pd.Series(False, index=merged.index)
+    if switched.any() and wall_metric in comparable:
+        use_wall = (
+            switched
+            & merged[f"{decisive}_current"].notna()
+            & merged[f"{decisive}_baseline"].notna()
+            & merged[f"{wall_metric}_current"].notna()
+            & merged[f"{wall_metric}_baseline"].notna()
+        )
         merged["compared_on"] = decisive.rsplit("_", 1)[0]
-        merged.loc[switched, "compared_on"] = "wall_ms"
+        merged.loc[use_wall, "compared_on"] = "wall_ms"
+        merged.loc[switched & ~use_wall, "compared_on"] = ""
         result_cols.append("compared_on")
 
     # A grid point the baseline measured but the current run did not is a
@@ -130,28 +172,12 @@ def compare_summaries(
     problem = pd.Series("", index=merged.index)
     problem[merged["_merge"] == "right_only"] = MISSING_CURRENT
     problem[(merged["_merge"] == "both") & merged[f"{decisive}_current"].isna()] = NO_TIMING
-    if "compared_on" not in merged.columns:
-        # The timing source switched and there is no wall clock to fall back on.
-        problem[switched & (problem == "")] = SOURCE_CHANGED
+    problem[switched & ~use_wall & (problem == "")] = SOURCE_CHANGED
     problem[~measured_before] = ""
     merged["problem"] = problem
-    merged[f"{decisive}_regression"] = measured_before & (
-        (verdict_pct > threshold_pct) | (problem != "")
-    )
+    judged = _verdicts(merged, decisive, threshold_pct)
+    merged[f"{decisive}_regression"] = _regressions(judged)
     result_cols.extend([f"{decisive}_regression", "problem"])
-
-    for metric in ["peak_rss_mb_median", "peak_rss_mb_mean"]:
-        curr_col, base_col = f"{metric}_current", f"{metric}_baseline"
-        if curr_col in merged.columns and base_col in merged.columns:
-            merged[f"{metric}_delta"] = merged[curr_col] - merged[base_col]
-            merged[f"{metric}_delta_pct"] = (
-                (merged[curr_col] - merged[base_col]) / merged[base_col] * 100
-            ).round(2)
-            result_cols.extend(
-                [curr_col, base_col, f"{metric}_delta", f"{metric}_delta_pct"]
-            )
-
-    result_cols = [c for c in result_cols if c in merged.columns]
     return merged[result_cols].reset_index(drop=True)
 
 
@@ -162,47 +188,33 @@ def comparison_tally(comparison_df: pd.DataFrame, threshold_pct: float) -> dict[
     `_delta_pct` column would tally one faster configuration once per metric it
     happens to carry, letting a run report more wins than it compared.
     """
-    regression_cols = [c for c in comparison_df.columns if c.endswith("_regression")]
-    decisive_delta = next(
-        (c.replace("_regression", "_delta_pct") for c in regression_cols), None
-    )
-    improvements = 0
-    compared = len(comparison_df)
-    if decisive_delta and decisive_delta in comparison_df.columns:
-        verdict = comparison_df[decisive_delta]
-        if "compared_on" in comparison_df.columns and "wall_ms_median_delta_pct" in comparison_df.columns:
-            verdict = verdict.where(
-                comparison_df["compared_on"] != "wall_ms",
-                comparison_df["wall_ms_median_delta_pct"],
-            )
-        improvements = int((verdict < -threshold_pct).sum())
-        # Rows present on one side only were matched against nothing.
-        compared = int(verdict.notna().sum())
-    problems = 0
-    if "problem" in comparison_df.columns:
-        problems = int((comparison_df["problem"].fillna("") != "").sum())
+    return _tally(verdicts(comparison_df, threshold_pct))
 
+
+def _regressions(judged: pd.DataFrame) -> pd.Series:
+    return judged["verdict"].isin(["slower", *PROBLEM_EXPLANATIONS])
+
+
+def _tally(judged: pd.DataFrame) -> dict[str, int]:
+    kinds = judged.get("verdict", pd.Series(dtype=str))
+    problems = int(kinds.isin(PROBLEM_EXPLANATIONS).sum())
     return {
-        "compared": compared,
-        "regressions": int(sum(comparison_df[c].sum() for c in regression_cols)),
-        "improvements": improvements,
+        "compared": int(kinds.isin(["slower", "faster", "unchanged"]).sum()),
+        "regressions": int((kinds == "slower").sum()) + problems,
+        "improvements": int((kinds == "faster").sum()),
         "unmeasured": problems,
     }
 
 
 def comparison_keys(comparison_df: pd.DataFrame) -> list[str]:
     """The grid columns identifying each row of a comparison."""
-    return [
-        c
-        for c in comparison_df.columns
-        if c not in ("problem", "compared_on") and not str(c).endswith(METRIC_SUFFIXES)
-    ]
+    return [c for c in comparison_df.columns if c not in _RESULT_COLUMNS]
 
 
 def decisive_metric(comparison_df: pd.DataFrame) -> str | None:
     """The one duration column the verdicts rest on."""
     return next(
-        (c[: -len("_regression")] for c in comparison_df.columns if c.endswith("_regression")),
+        (m for m in TIME_COLUMN_PREFERENCE if f"{m}_regression" in comparison_df.columns),
         None,
     )
 
@@ -213,22 +225,29 @@ def verdicts(comparison_df: pd.DataFrame, threshold_pct: float) -> pd.DataFrame:
     Rows that fell back to wall clock (the timing source switched) are judged,
     and so shown, on wall clock.
     """
+    _validate_threshold(threshold_pct)
     metric = decisive_metric(comparison_df)
     if metric is None:
         return pd.DataFrame(index=comparison_df.index)
-    pct = comparison_df[f"{metric}_delta_pct"].copy()
-    current = comparison_df[f"{metric}_current"].copy()
-    baseline = comparison_df[f"{metric}_baseline"].copy()
-    if "compared_on" in comparison_df.columns:
-        on_wall = comparison_df["compared_on"] == "wall_ms"
-        for values, suffix in ((pct, "_delta_pct"), (current, "_current"), (baseline, "_baseline")):
-            column = f"wall_ms_median{suffix}"
-            if column in comparison_df.columns:
-                values.update(comparison_df.loc[on_wall, column])
+    return _verdicts(comparison_df, metric, threshold_pct)
+
+
+def _verdicts(comparison_df: pd.DataFrame, metric: str, threshold_pct: float) -> pd.DataFrame:
+    def values(field: str) -> pd.Series:
+        series = comparison_df[f"{metric}_{field}"]
+        if "compared_on" not in comparison_df:
+            return series
+        wall = metric.replace("time_ms", "wall_ms")
+        return series.mask(comparison_df["compared_on"] == "wall_ms", comparison_df[f"{wall}_{field}"])
+
+    pct, current, baseline = values("delta_pct"), values("current"), values("baseline")
     problem = comparison_df.get("problem", pd.Series("", index=comparison_df.index)).fillna("")
     verdict = pd.Series("unchanged", index=comparison_df.index)
-    verdict[pct > threshold_pct] = "slower"
-    verdict[pct < -threshold_pct] = "faster"
+    # Ignore floating-point noise at the exact boundary, but keep the CSV
+    # values unrounded. A 5.001% change exceeds a 5% threshold.
+    change = pct.round(12)
+    verdict[(change > threshold_pct) | ((baseline == 0) & (current > 0))] = "slower"
+    verdict[change < -threshold_pct] = "faster"
     verdict[baseline.isna()] = "new"
     verdict[baseline.isna() & current.isna()] = "unmeasured"
     verdict[problem != ""] = problem[problem != ""]
@@ -260,7 +279,7 @@ _NA = '<span class="na">—</span>'
 
 
 def _verdict_table(
-    comparison_df: pd.DataFrame, verdict: pd.DataFrame, keys: list[str], metric: str
+    comparison_df: pd.DataFrame, verdict: pd.DataFrame, keys: list[str], metric: str, threshold_pct: float
 ) -> str:
     """The headline table: what changed and by how much, worst first.
 
@@ -285,19 +304,24 @@ def _verdict_table(
     for i in order:
         kind = str(verdict.at[i, "verdict"])
         badge_cls = _VERDICT_CLASS.get(kind, "bad")
-        cells = [f"<td>{_fmt_val(comparison_df.at[i, k], k)}</td>" for k in keys]
+        cells = [
+            f"<td{_sort_value(comparison_df.at[i, k], len(verdict))}>{_fmt_val(comparison_df.at[i, k], k)}</td>"
+            for k in keys
+        ]
         cells.append(
             f'<td><span class="badge {badge_cls}">{esc(VERDICT_TEXT.get(kind, kind))}</span></td>'
         )
         pct = cast(float, verdict.at[i, "delta_pct"])
         # Only the decisive change is coloured, and only when it decided.
         tone = {"slower": " bad", "faster": " good"}.get(kind, "")
-        cells.append(
-            f'<td class="num delta{tone}">{format_pct(pct) if pd.notna(pct) else _NA}</td>'
-        )
+        change = format_pct(pct) if pd.notna(pct) else _NA
+        if tone and pd.notna(pct) and round(abs(pct), 1) <= threshold_pct:
+            change = f"{pct:+.12g}%"
+        cells.append(f'<td class="num delta{tone}"{_sort_value(pct, len(verdict))}>{change}</td>')
         for column in ("current", "baseline"):
             value = cast(float, verdict.at[i, column])
-            cells.append(f'<td class="num">{format_number(value) if pd.notna(value) else _NA}</td>')
+            shown = format_number(value) if pd.notna(value) else _NA
+            cells.append(f'<td class="num"{_sort_value(value, len(verdict))}>{shown}</td>')
         rows.append(f"<tr>{''.join(cells)}</tr>")
     head = "".join(f"<th>{esc(column_label(k))}</th>" for k in keys)
     head += (
@@ -308,8 +332,11 @@ def _verdict_table(
         f"; every row has {esc(column_label(k))} = {esc(str(comparison_df[k].iloc[0]))}"
         for k in shared
     )
+    note = ""
+    if (verdict["baseline"] == 0).any():
+        note = " A zero baseline has no percentage change. Any increase counts as slower."
     return (
-        f'<p class="desc">Judged on {esc(name.lower())}, worst first{scope}.</p>'
+        f'<p class="desc">Judged on {esc(name.lower())}, worst first{scope}.{note}</p>'
         '<div class="table-wrap"><table class="data-table">'
         f"<thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
     )
@@ -354,6 +381,7 @@ def generate_comparison_report(
     output_path: Optional[Path] = None,
     current_name: str | None = None,
     baseline_name: str | None = None,
+    offline: bool = False,
 ) -> str:
     """Generate an HTML comparison report.
 
@@ -364,12 +392,12 @@ def generate_comparison_report(
     from ..plotting.comparison import plot_deltas
     from ..plotting.save import chart_sections
 
-    tally = comparison_tally(comparison_df, threshold_pct)
+    verdict = verdicts(comparison_df, threshold_pct)
+    tally = _tally(verdict)
     unmeasured = tally["unmeasured"]
     slower = tally["regressions"] - unmeasured
     keys = comparison_keys(comparison_df)
     metric = decisive_metric(comparison_df)
-    verdict = verdicts(comparison_df, threshold_pct)
 
     failed = tally["regressions"] > 0
     parts = []
@@ -380,8 +408,11 @@ def generate_comparison_report(
     banner = (
         f"{tally['regressions']} regression(s) detected: " + " + ".join(parts)
         if failed
-        else "No regressions detected — every configuration is within the threshold"
+        else "No regressions detected among the configurations compared"
     )
+    if not failed and not tally["compared"]:
+        failed = True
+        banner = "No configurations could be compared. The baseline has no measurements."
     cards = [
         _stat_card(str(tally["compared"]), "Compared"),
         _stat_card(str(slower), "Slower", "err" if slower else "ok"),
@@ -398,13 +429,15 @@ def generate_comparison_report(
     ]
     specs: list[dict] = []
     if metric is not None:
+        # A Python caller can regenerate the report with a different threshold.
+        comparison_df = comparison_df.assign(**{f"{metric}_regression": _regressions(verdict)})
         charts_html, specs = chart_sections(
             [plot_deltas(comparison_df, verdict, keys, threshold_pct)]
         )
         sections.append(charts_html)
         sections.append(
             '<section class="section"><h2>Configurations</h2>'
-            f"{_verdict_table(comparison_df, verdict, keys, metric)}</section>"
+            f"{_verdict_table(comparison_df, verdict, keys, metric, threshold_pct)}</section>"
         )
     sections.append(
         '<section class="section"><details><summary>Every metric, side by side</summary>'
@@ -421,6 +454,7 @@ def generate_comparison_report(
         meta=meta,
         body="\n".join(s for s in sections if s),
         specs=specs,
+        offline=offline,
         footer=f'Generated by <a href="{PROJECT_URL}">TempoBench</a> · '
         f"{esc(str(get_system_info()['timestamp']))}",
     )

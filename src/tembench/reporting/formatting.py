@@ -144,6 +144,13 @@ def _fmt_val(val, col: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _sort_value(value: object, row_count: int) -> str:
+    """Keep full numeric precision for sorting long tables with rounded cells."""
+    if row_count >= 8 and isinstance(value, (int, float, np.number)) and pd.notna(value):
+        return f' data-value="{html.escape(str(value))}"'
+    return ""
+
+
 def _table_html(
     df: pd.DataFrame,
     cls: str = "data-table",
@@ -169,6 +176,7 @@ def _table_html(
         for col in df.columns:
             val = row[col]
             classes = []
+            sort_value = ""
             if highlight_col and col == highlight_col:
                 classes.append("highlight")
             if cell_class is not None:
@@ -177,11 +185,12 @@ def _table_html(
                     classes.append(extra)
             if isinstance(val, (int, float, np.number)) and not isinstance(val, (bool, np.bool_)):
                 classes.append("num")
+                sort_value = _sort_value(val, len(df))
             elif isinstance(val, str) and len(val) > 40:
                 classes.append("wrap")  # prose, such as caveats, wraps
 
             css = f' class="{" ".join(classes)}"' if classes else ""
-            h.append(f"<td{css}>{_fmt_val(val, str(col))}</td>")
+            h.append(f"<td{css}{sort_value}>{_fmt_val(val, str(col))}</td>")
         h.append("</tr>")
 
     h.append("</tbody></table></div>")

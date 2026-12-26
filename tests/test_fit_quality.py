@@ -167,8 +167,10 @@ def test_series_too_short_to_compare_has_no_runner_up():
     assert fits.loc[0, "runner_up"] is None
     # No comparison happened, so ambiguity is not claimed either; the series is
     # already called out for having too few points.
-    assert "ambiguous-class" not in fits.loc[0, "confidence_notes"]
-    assert "fewer than" in fits.loc[0, "confidence_notes"]
+    notes = fits.loc[0, "confidence_notes"]
+    assert isinstance(notes, str)
+    assert "ambiguous-class" not in notes
+    assert "fewer than" in notes
 
 
 def test_fit_models_reports_confidence_per_series():
@@ -296,3 +298,20 @@ def test_spread_columns_are_optional():
         pd.DataFrame(rows), "n", "t", ["impl"], spread_cols=("t_p10", "t_p90")
     )
     assert "machine busy" not in str(fits.loc[0, "confidence_notes"])
+
+
+def test_mixed_time_sources_are_flagged_only_for_the_canonical_fit():
+    df = pd.DataFrame([
+        {"impl": "a", "n": n, "time_ms_median": n, "wall_ms_median": n, "time_source": source}
+        for n, source in [(10, "wall"), (100, "reported"), (1000, "reported"), (10000, "reported")]
+    ])
+    canonical = fit_models(df, "n", "time_ms_median", ["impl"]).iloc[0]
+    assert "mixed-time-sources" in canonical["caveats"]
+    assert canonical["confidence"] != "high"
+    wall = fit_models(df, "n", "wall_ms_median", ["impl"]).iloc[0]
+    assert "mixed-time-sources" not in wall["caveats"]
+
+
+def test_repeated_observations_of_a_single_size_do_not_establish_growth():
+    data = pd.DataFrame({"n": [2, 2, 2], "time": [1, 2, 3], "bench": ["a"] * 3})
+    assert fit_models(data, "n", "time", ["bench"]).empty

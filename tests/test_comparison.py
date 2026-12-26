@@ -3,13 +3,19 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
+import pytest
+from typer.testing import CliRunner
 
+from tembench.cli import app
 from tembench.reporting import compare_summaries
 from tembench.reporting.comparison import (
     MISSING_CURRENT,
     NO_TIMING,
     SOURCE_CHANGED,
+    comparison_keys,
     comparison_tally,
+    generate_comparison_report,
+    verdicts,
 )
 
 
@@ -337,3 +343,96 @@ def test_comparison_columns_get_readable_names():
     assert column_label("time_ms_median_delta_pct") == "Median time Δ%"
     assert column_label("peak_rss_mb_median_baseline") == "Median peak memory, baseline (MB)"
     assert column_label("rss") == "Resid. SS"
+
+
+def test_shared_axes_must_identify_one_row_per_summary():
+    current = pd.DataFrame({"bench": ["b", "b"], "n": [1, 2], "time_ms_median": [1, 2]})
+    baseline = pd.DataFrame({"bench": ["b"], "size": [1], "time_ms_median": [1]})
+    with pytest.raises(ValueError, match="uniquely identify rows in the current"):
+        compare_summaries(current, baseline)
+    with pytest.raises(ValueError, match="uniquely identify rows in the baseline"):
+        compare_summaries(baseline, current)
+
+
+def test_csv_grid_labels_survive_reserved_words_and_suffixes(tmp_path: Path):
+    rows = [
+        {"bench": "001", "mode_regression": label, "time_ms_median": 1.0}
+        for label in ("NA", "null")
+    ]
+    path = _summary(tmp_path / "summary.csv", rows)
+    result = compare_summaries(path, path)
+    assert comparison_keys(result) == ["bench", "mode_regression"]
+    assert set(result["mode_regression"]) == {"NA", "null"}
+    assert set(result["bench"]) == {"001"}
+    assert comparison_tally(result, 5)["compared"] == 2
+
+
+def test_threshold_applies_before_display_rounding():
+    baseline = pd.DataFrame({"n": [1, 2, 3], "time_ms_median": [100, 100, 0.15]})
+    current = baseline.assign(time_ms_median=[105.001, 94.999, 0.1575])
+    df = compare_summaries(current, baseline, threshold_pct=5)
+    assert df["time_ms_median_regression"].tolist() == [True, False, False]
+    assert verdicts(df, 5)["verdict"].tolist() == ["slower", "faster", "unchanged"]
+    assert comparison_tally(df, 5) == {"compared": 3, "regressions": 1, "improvements": 1, "unmeasured": 0}
+    assert "+5.001%" in generate_comparison_report(df)
+    # A report regenerated at a different threshold must use it throughout.
+    assert "No regressions detected" in generate_comparison_report(df, threshold_pct=6)
+
+
+def test_zero_baseline_has_no_percentage_but_a_definite_verdict():
+    baseline = pd.DataFrame({"n": [1, 2], "time_ms_median": [0, 0]})
+    df = compare_summaries(baseline.assign(time_ms_median=[0, 1]), baseline)
+    assert df["time_ms_median_delta_pct"].isna().all()
+    assert df["time_ms_median_regression"].tolist() == [False, True]
+    assert verdicts(df, 5)["verdict"].tolist() == ["unchanged", "slower"]
+    assert comparison_tally(df, 5)["compared"] == 2
+    assert "1 slower than the baseline" in generate_comparison_report(df)
+
+
+@pytest.mark.parametrize("stat", ["mean", "median"])
+def test_source_switch_requires_wall_measurements_for_that_point(stat: str):
+    baseline = pd.DataFrame({
+        "n": [1, 2, 3],
+        f"time_ms_{stat}": [1, 1, 1],
+        "time_source": ["reported"] * 3,
+        f"wall_ms_{stat}": [100, None, 100],
+    })
+    current = pd.DataFrame({
+        "n": [1, 2, 3],
+        f"time_ms_{stat}": [80, 80, 80],
+        "time_source": ["wall"] * 3,
+        f"wall_ms_{stat}": [80, 80, None],
+    })
+    df = compare_summaries(current, baseline)
+    assert df[f"time_ms_{stat}_regression"].tolist() == [False, True, True]
+    assert verdicts(df, 5)["verdict"].tolist() == ["faster", SOURCE_CHANGED, SOURCE_CHANGED]
+    assert comparison_tally(df, 5) == {"compared": 1, "regressions": 2, "improvements": 1, "unmeasured": 2}
+
+
+@pytest.mark.parametrize("threshold", [-1.0, float("nan"), float("inf")])
+def test_invalid_thresholds_cannot_silence_regressions(threshold: float):
+    df = pd.DataFrame({"n": [1], "time_ms_median": [1]})
+    with pytest.raises(ValueError, match="threshold"):
+        compare_summaries(df, df, threshold_pct=threshold)
+
+
+@pytest.mark.parametrize(
+    ("timings", "message"),
+    [
+        ([None], "baseline has no measurements"),
+        ([1, 2], "do not uniquely identify"),
+        (["invalid"], "finite, non-negative"),
+        ([float("inf")], "finite, non-negative"),
+        ([-1], "finite, non-negative"),
+    ],
+)
+def test_invalid_baseline_fails_cleanly(tmp_path: Path, timings: list, message: str):
+    baseline = _summary(tmp_path / "base.csv", [{"n": 1, "time_ms_median": t} for t in timings])
+    current = _summary(tmp_path / "cur.csv", [{"n": 1, "time_ms_median": 100}])
+    report = tmp_path / "report.html"
+    result = CliRunner().invoke(
+        app, ["compare", "--current", str(current), "--baseline", str(baseline), "--output", str(report)]
+    )
+    assert result.exit_code == 1
+    assert message in " ".join(result.output.split())
+    assert not report.exists()
