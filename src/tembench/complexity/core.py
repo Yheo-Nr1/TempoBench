@@ -73,7 +73,7 @@ def fit_models(
        `offset`) until it sits over every point — a proper upper bound.
 
     Rows whose size or duration is missing or non-finite are ignored; a group
-    left with fewer than two points is not fitted.
+    left with fewer than two distinct sizes is not fitted.
 
     Returns DataFrame: by…, model, display_model, C, baseline, offset, formula,
     rss, nobs, empirical_exponent, exponent_ci_low, exponent_ci_high,
@@ -101,7 +101,7 @@ def fit_models(
         x = xs_raw[finite].tolist()
         y = ys_raw[finite].tolist()
 
-        if len(x) < 2:
+        if len(set(x)) < 2:
             continue
 
         # How many trials the thinnest point in this series was built from.
@@ -181,6 +181,11 @@ def fit_models(
             dropped_outlier=model == "O(1)" and _constant_only_without_outlier(y, x),
             min_samples=min_samples,
             max_relative_spread=max_relative_spread,
+            mixed_time_sources=(
+                y_col.startswith("time_ms_")
+                and "time_source" in group
+                and group["time_source"].nunique() > 1
+            ),
         )
         rec.update(
             {

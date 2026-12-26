@@ -9,7 +9,7 @@ import altair as alt
 import pandas as pd
 
 from ..reporting.formatting import column_label
-from ..summarize import grid_columns
+from ..summarize import grid_columns, read_summary_csv
 
 #: Categorical palette, in fixed order: slot k always goes to the k-th series
 #: (sorted by name), so a series keeps its colour across every chart.  The order
@@ -167,7 +167,7 @@ LOG_SPAN = 30.0
 
 def read_summary(summary: Path | pd.DataFrame, bench: str | None = None) -> pd.DataFrame:
     """The summary as a frame, narrowed to one benchmark when `bench` is set."""
-    df = summary.copy() if isinstance(summary, pd.DataFrame) else pd.read_csv(summary)
+    df = summary.copy() if isinstance(summary, pd.DataFrame) else read_summary_csv(summary)
     if bench is None:
         return df
     if "bench" not in df.columns:

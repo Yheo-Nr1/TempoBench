@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import json
+import math
+from collections import Counter, deque
 from pathlib import Path
 from typing import Optional
 
 import typer
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
-from ...summarize import read_jsonl
+from ...summarize import ReadDiagnostics, iter_jsonl
 from ..app import app, console
+
+
+def _measurement(value: object, decimals: int) -> str:
+    try:
+        number = float(str(value))
+    except ValueError:
+        return "-"
+    return f"{number:.{decimals}f}" if math.isfinite(number) and number >= 0 else "-"
 
 
 @app.command()
@@ -35,22 +47,24 @@ def inspect(
         tembench inspect --runs artifacts/runs.jsonl --count 5
         tembench inspect --status failed
     """
-    all_runs = read_jsonl(runs)
-    if not all_runs:
+    counts: Counter[str] = Counter()
+    shown: deque[dict] = deque(maxlen=count)
+    diagnostics = ReadDiagnostics()
+    for rec in iter_jsonl(runs, diagnostics):
+        counts[str(rec.get("status"))] += 1
+        if status is None or rec.get("status") == status:
+            shown.append(rec)
+    if diagnostics.skipped:
+        console.print(f"[yellow]![/yellow] {diagnostics.message()}")
+    if not counts:
         console.print("[yellow]No runs found in the file.[/yellow]")
         return
-
-    filtered_runs = [r for r in all_runs if r.get("status") == status] if status else all_runs
-
-    counts: dict[str, int] = {}
-    for rec in all_runs:
-        counts[str(rec.get("status"))] = counts.get(str(rec.get("status")), 0) + 1
 
     console.print()
     stats_table = Table(show_header=False, box=None, padding=(0, 2))
     stats_table.add_column("", style="dim")
     stats_table.add_column("", style="bold")
-    stats_table.add_row("Total Runs", str(len(all_runs)))
+    stats_table.add_row("Total Runs", str(sum(counts.values())))
     stats_table.add_row("Successful", f"[green]{counts.get('ok', 0)}[/green]")
     for label, key, style in (
         ("Failed", "failed", "red"),
@@ -64,8 +78,9 @@ def inspect(
     console.print(Panel(stats_table, title="Run Statistics", border_style="blue"))
     console.print()
 
-    # Show recent runs table
-    shown = filtered_runs[-count:]
+    if not shown:
+        console.print(f"No trials with status {status!r}.", markup=False)
+        return
 
     table = Table(title=f"Recent Runs (last {len(shown)})")
     table.add_column("Status", justify="center")
@@ -83,7 +98,7 @@ def inspect(
             "error": "[red]✗ error[/red]",
             "timeout": "[yellow]⏱ timeout[/yellow]",
             "skipped": "[yellow]⊘ skipped[/yellow]",
-        }.get(status_val, status_val)
+        }.get(status_val, escape(status_val))
 
         wall_ms = rec.get("wall_ms")
         reported_ms = rec.get("reported_ms")
@@ -91,11 +106,11 @@ def inspect(
 
         table.add_row(
             status_display,
-            f"{wall_ms:.2f}" if wall_ms is not None else "-",
-            f"{reported_ms:.3f}" if reported_ms is not None else "-",
-            f"{peak_rss:.2f}" if peak_rss is not None else "-",
-            rec.get("cmd", "")[:40],
-            json.dumps(rec.get("params", {})),
+            _measurement(wall_ms, 2),
+            _measurement(reported_ms, 3),
+            _measurement(peak_rss, 2),
+            Text(str(rec.get("cmd") or "")[:40]),
+            Text(json.dumps(rec.get("params", {}), ensure_ascii=False)),
         )
 
     console.print(table)
@@ -117,4 +132,4 @@ def inspect(
         console.print("[red bold]Messages from unsuccessful trials[/red bold]")
         for line, occurrences in sorted(messages.items(), key=lambda item: -item[1]):
             suffix = f" [dim](x{occurrences})[/dim]" if occurrences > 1 else ""
-            console.print(f"  {line}{suffix}")
+            console.print(f"  {escape(line)}{suffix}")

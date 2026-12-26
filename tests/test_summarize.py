@@ -311,3 +311,48 @@ def test_metric_wall_ignores_a_reported_marker(tmp_path: Path):
     row = summarize_runs(p).iloc[0]
     assert row["time_source"] == "wall"
     assert row["time_ms_median"] == 100.0
+
+
+def test_nonfinite_or_negative_measurements_are_unavailable(tmp_path: Path):
+    path = tmp_path / "runs.jsonl"
+    _write_runs(path, [
+        {"bench": "b", "params": {"n": 1}, "status": "ok", "reported_ms": "inf", "wall_ms": "42", "peak_rss_mb": -1},
+        {"bench": "b", "params": {"n": 1}, "status": "ok", "reported_ms": 3, "wall_ms": "44", "peak_rss_mb": 10},
+        {"bench": "b", "params": {"n": 2}, "status": "ok", "reported_ms": -1, "wall_ms": "not measured"},
+    ])
+    for include_outliers in [False, True]:
+        df = summarize_runs(path, include_outliers=include_outliers).set_index("n")
+        assert df.loc[1, "time_source"] == "wall"
+        assert df.loc[1, "time_ms_median"] == 43
+        assert df.loc[1, "peak_rss_mb_median"] == 10
+        assert pd.isna(df.loc[2, "time_ms_median"])
+        assert df.loc[2, "ok"] == 1
+
+
+def test_grouped_percentiles_and_tukey_fences_remain_per_point(tmp_path: Path):
+    path = tmp_path / "runs.jsonl"
+    _write_runs(path, [
+        {"bench": "b", "params": {"n": n}, "status": "ok", "wall_ms": multiplier * n}
+        for n in (1, 1000) for multiplier in [1, 2, 3, 4, 50]
+    ])
+    df = summarize_runs(path)
+    assert df["ok"].tolist() == [5, 5]
+    assert df["time_ms_count"].tolist() == [4, 4]
+    assert df["time_ms_p10"].tolist() == [1.3, 1300]
+    assert df["time_ms_p90"].tolist() == [3.7, 3700]
+    assert summarize_runs(path, include_outliers=True)["time_ms_count"].tolist() == [5, 5]
+
+
+def test_imported_grid_fields_cannot_overwrite_trial_metrics(tmp_path: Path):
+    from tembench.summarize import ReadDiagnostics
+
+    path = tmp_path / "runs.jsonl"
+    _write_runs(path, [
+        {"bench": "b", "params": {"bench": "other"}, "status": "ok", "wall_ms": 20},
+        {"bench": "b", "params": {"wall_ms": 10}, "status": "ok"},
+        {"bench": "b", "status": "ok", "wall_ms": 50},
+    ])
+    diagnostics = ReadDiagnostics()
+    df = summarize_runs(path, diagnostics=diagnostics)
+    assert diagnostics.skipped == 2 and diagnostics.first_bad_line == 1
+    assert df["time_ms_median"].tolist() == [50]

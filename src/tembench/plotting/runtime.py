@@ -146,7 +146,7 @@ def plot_runtime(
         f"{x}:Q", title=label(x), scale=axis_scale(log_x, zero=False), axis=number_axis(log_x, frame[x])
     )
     y_scale = axis_scale(log_y)
-    spanned = pd.concat([frame[y_col], frame.get("yhat", pd.Series(dtype=float))])
+    spanned = pd.concat([frame[y_col], frame["yhat"]]) if "yhat" in frame else frame[y_col]
     y_axis = number_axis(log_y, spanned)
 
     color_enabled = series is not None
