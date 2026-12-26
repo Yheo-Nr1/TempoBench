@@ -11,6 +11,9 @@ A language-agnostic benchmarking CLI that runs any command with parameter sweeps
 
 ## Features
 
+- **[Plan a sweep](docs/planning.md)** — preview commands, count launches and estimate the total timeout budget without executing any builds or trials.
+- **[Resume a run](docs/resume.md)** — recover missing repetitions in serial or parallel, with checks for changed settings and damaged logs.
+- **[Run a pipeline](docs/pipeline.md)** — turn a YAML file into a report and a verifiable set of artifacts. Add a baseline for [JSON, Markdown and JUnit results](docs/ci-exports.md).
 - **Parameter sweeps** — define grids of inputs and implementations; every combination is executed with configurable repeats, warm-ups, and timeouts.
 - **Parallel execution** — run grid points concurrently with `--workers`/`-j` to cut total benchmark time on multi-core machines.
 - **Metrics collection** — wall-clock time and peak RSS are captured per trial using OS-native tools (`psutil`), with outlier filtering via Tukey fences.
@@ -49,6 +52,20 @@ mypy
 
 ## Quickstart
 
+Run the [short sorting example](examples/quickstart.yaml) from the repository root. It uses the current Python interpreter and needs no compiler.
+
+```bash
+tembench plan --config examples/quickstart.yaml
+tembench pipeline --config examples/quickstart.yaml --out-dir artifacts/first
+tembench verify --manifest artifacts/first/manifest.json --require-passed
+```
+
+Open `artifacts/first/report.html` to see eight configurations and their fitted curves. The example runs 40 measured trials and eight warm-ups. To continue after an interruption, repeat the pipeline command with `--resume`. Choose a fresh directory for an independent measurement.
+
+Use `--bench py_sort --where impl=sorted` with `plan`, `run` or `pipeline` to select one input order. See [running and verifying a pipeline](docs/pipeline.md) for a baseline comparison and CI exit codes.
+
+### Run individual steps
+
 **1. Define a benchmark** in YAML (see [`examples/unique_bench.yaml`](examples/unique_bench.yaml)):
 
 ```yaml
@@ -85,7 +102,7 @@ grid point once — so a typo, a missing interpreter, or a config that would
 silently fall back to wall-clock timing surfaces in seconds rather than after a
 long run. It exits non-zero if the command does not run.
 
-**3. Run the pipeline:**
+**3. Run and analyze the sweep**
 
 ```bash
 # Sequential (default)
@@ -134,6 +151,7 @@ could describe a previous run or a different metric, so it is only used on reque
 
 | Example | What it shows |
 |---------|---------------|
+| [`examples/quickstart.yaml`](examples/quickstart.yaml) | A small sort benchmark for trying the complete pipeline |
 | [`examples/unique_bench.yaml`](examples/unique_bench.yaml) | Three ways to count unique values (O(n²), O(n log n), O(n)) in one sweep; `run_example.sh` runs the whole pipeline on it |
 | [`examples/sort_bench.yaml`](examples/sort_bench.yaml) | Python's sort on random, sorted and reversed input |
 | [`examples/cross_language`](examples/cross_language) | Seven algorithms, one per class, in C++, Rust and Python: checks that every language computes the same result and is fitted the same class |
@@ -143,12 +161,15 @@ could describe a previous run or a different metric, so it is only used on reque
 
 | Command       | Description                                                |
 |---------------|------------------------------------------------------------|
+| [`plan`](docs/planning.md) | Preview a sweep and its launch budget in text or JSON |
+| [`pipeline`](docs/pipeline.md) | Run, analyze, report and optionally compare in one command |
+| [`verify`](docs/pipeline.md#verify-a-downloaded-run) | Check the files listed in a pipeline manifest |
 | `validate`    | Check a config and trial-run its cheapest grid point       |
-| `run`         | Execute benchmarks and write JSONL results                 |
+| [`run`](docs/resume.md) | Execute selected benchmarks or resume an interrupted sweep |
 | `summarize`   | Aggregate runs into CSV with medians, percentiles, counts  |
 | `plot`        | Generate a runtime chart with optional Big-O fit overlay   |
 | `report`      | Build a single-file HTML report                            |
-| `compare`     | Detect regressions against a baseline summary              |
+| [`compare`](docs/ci-exports.md) | Detect regressions and export HTML, CSV, JSON, Markdown or JUnit |
 | `dashboard`   | Create a multi-chart interactive dashboard                 |
 | `inspect`     | Preview recent runs in a table                             |
 | `memory`      | Generate a memory-usage chart                              |
@@ -156,7 +177,7 @@ could describe a previous run or a different metric, so it is only used on reque
 | `reel`        | Render a short vertical video of the run and its fit       |
 | `sysinfo`     | Display system information for reproducibility             |
 
-Run `tembench --help` or `tembench <command> --help` for full option details. Every chart and report command takes its output path as `--output` or `--out-html`, and `plot`, `dashboard`, `memory` and `heatmap` take `--bench` to chart one benchmark.
+Run `tembench --help` or `tembench <command> --help` for full option details. Standalone chart and report commands take their output path as `--output` or `--out-html`, and `plot`, `dashboard`, `memory` and `heatmap` take `--bench` to chart one benchmark.
 
 Axes switch to a log scale on their own when the values span more than 30×, which
 timings across a sweep almost always do; `--log-x/--no-log-x` and
@@ -365,9 +386,12 @@ empty artifacts:
 
 | Situation                                   | Exit | Override           |
 |---------------------------------------------|------|--------------------|
+| `pipeline` has failed trials, no usable timing or a baseline regression | 1 | — |
+| `verify` detects missing or changed artifacts | 1 | — |
+| `verify` checks an intact bundle from a failed pipeline | 0 | `--require-passed` makes it 1 |
 | `validate` probe could not run the command  | 1    | `--no-probe`       |
 | No trial succeeded                          | 1    | —                  |
-| Some trials failed or errored               | 1    | `--allow-failures` |
+| Some trials failed or errored               | 1    | `run --allow-failures` |
 | Trials timed out or were skipped            | 0    | `--strict` makes it 1 |
 | `summarize` found no usable timing         | 1    | —                  |
 | `summarize` skipped malformed JSONL records but found usable timings | 0 | `--strict` makes it 1 |
@@ -377,6 +401,8 @@ empty artifacts:
 | `compare`: a point the baseline measured has no timing now (all trials failed, or it is missing) | 1 | — |
 
 ### Recovering a partial run
+
+Keep the original `provenance.json` and `runs.jsonl` together. Repeat the command with `--resume` and the same selection, worker count, seed and retries. The runner validates the checkpoint before executing any new trials. Its exit status includes earlier failures. [Recovery details and limitations](docs/resume.md) cover timeout pruning, duplicate parameters and older logs.
 
 Sequential runs write each repetition as it finishes. Parallel workers return
 a batch after each grid point. A new run overwrites `runs.jsonl` by default.
@@ -392,6 +418,8 @@ tembench summarize --strict --runs artifacts/runs.jsonl --out-csv artifacts/summ
 ```
 
 ### Comparing against a baseline
+
+Use `pipeline --baseline baseline/summary.csv` to produce all [CI exports](docs/ci-exports.md) during a sweep. For existing summaries, choose the files you need with `compare`.
 
 ```bash
 tembench compare --baseline baseline/summary.csv --current artifacts/summary.csv \
@@ -439,10 +467,12 @@ grid points are dispatched independently.
 
 ## Artifacts
 
-The default directory is `artifacts/`. Use `run --out-dir` to relocate the raw results and provenance, and pass the new paths to subsequent commands.
+The default directory is `artifacts/`. Use `pipeline --out-dir` to relocate the whole bundle, or `run --out-dir` to relocate the raw results and provenance for individual commands.
 
 | File              | Format | Contents                                      |
 |-------------------|--------|-----------------------------------------------|
+| `manifest.json` | JSON | Pipeline outcome, settings, counts, filenames, byte sizes and SHA-256 digests |
+| `comparison.*` | HTML, CSV, JSON, Markdown, JUnit XML | Baseline verdicts and diagnostic details |
 | `runs.jsonl`      | JSONL  | One JSON object per trial (status, wall_ms, reported_ms, peak_rss_mb, metric, stdout/stderr tails; attempts when retried) |
 | `provenance.json` | JSON   | Seed, worker count, CLI invocation, working directory, and the benchmark machine's platform/CPU/memory |
 | `summary.csv`     | CSV    | Median/mean/p10/p90 per grid point, for both the canonical (`time_ms_*`) and wall-clock (`wall_ms_*`) durations |
@@ -564,6 +594,10 @@ brief spike between samples is not missed) plus, for commands that spawn
 several processes, a sample of the whole tree every 0.1 s that counts pages
 shared between processes once. A trial with no reading at all has no
 `peak_rss_mb` rather than `0`.
+
+## Contributing
+
+The [contributor guide](CONTRIBUTING.md) links to beginner-friendly issues, shows how to set up a local run and maps each part of the codebase to its focused tests.
 
 ## License
 
