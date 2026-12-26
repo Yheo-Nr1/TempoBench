@@ -26,7 +26,7 @@ def plot_deltas(
     # A grid column with one value (a lone benchmark, say) only lengthens labels.
     named = [k for k in keys if comparison_df[k].nunique(dropna=False) > 1] or keys
     rows = verdict.assign(
-        _config=comparison_df[named].astype(str).agg(" · ".join, axis=1) if named else "all",
+        _config=comparison_df[named].astype("string").fillna("∅").agg(" · ".join, axis=1) if named else "all",
         _verdict=verdict["verdict"].map(VERDICT_TEXT).fillna(verdict["verdict"]),
     )
     drawn = rows[rows["delta_pct"].notna()]
