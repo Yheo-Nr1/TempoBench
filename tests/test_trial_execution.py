@@ -7,6 +7,7 @@ import os
 import sys
 import textwrap
 import time
+from io import BytesIO
 from pathlib import Path
 
 import psutil
@@ -15,8 +16,8 @@ from typer.testing import CliRunner
 
 from tembench.cli import app
 from tembench.config import Benchmark, Config, Limits
-from tembench.runner import _run_grid_point, format_cmd, run_benchmarks, run_once
-from tembench.runner.process import OUTPUT_TAIL_BYTES
+from tembench.runner import TrialResult, _run_grid_point, build_once, format_cmd, run_benchmarks, run_once
+from tembench.runner.process import MAX_MARKER_LINE_BYTES, OUTPUT_TAIL_BYTES, _find_reported_ms, _MemorySampler
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX process semantics")
 linux_only = pytest.mark.skipif(
@@ -177,7 +178,46 @@ def test_a_command_that_cannot_be_split_is_a_trial_error():
     assert "cannot parse" in (result.stderr or "")
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_empty_raw_command_does_not_abort_later_points(tmp_path: Path, workers: int):
+    cfg = Config(
+        benchmarks=[Benchmark(name="raw", cmd="{program:raw}")],
+        grid={"program": ["  ", format_cmd("{python} -V", {})]},
+        limits=Limits(workers=workers, warmups=0, repeats=1, shuffle=False),
+    )
+    out = tmp_path / "runs.jsonl"
+    run_benchmarks(cfg, out)
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert sorted(r["status"] for r in records) == ["error", "ok"]
+    assert "empty" in next(r["stderr"] for r in records if r["status"] == "error")
+
+
 # ---------- retries, pruning, and record shape ----------
+
+
+def test_serial_interrupt_keeps_earlier_repetitions_of_the_same_point(tmp_path: Path, monkeypatch):
+    out = tmp_path / "runs.jsonl"
+    cfg = Config(
+        benchmarks=[Benchmark(name="interrupted", cmd="test")],
+        grid={},
+        limits=Limits(warmups=0, repeats=3),
+    )
+    attempts = 0
+    progress: list[int] = []
+
+    def interrupt_second(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            assert progress == [1]
+            assert json.loads(out.read_text())["status"] == "ok"
+            raise KeyboardInterrupt
+        return TrialResult(ts="now", status="ok", wall_ms=2.5)
+
+    monkeypatch.setattr("tembench.runner.grid.run_once", interrupt_second)
+    with pytest.raises(KeyboardInterrupt):
+        run_benchmarks(cfg, out, on_trial=lambda name, params, rep, total, rec: progress.append(rep))
+    assert json.loads(out.read_text())["wall_ms"] == 2.5
 
 
 def _flaky(tmp_path: Path) -> Path:
@@ -246,6 +286,18 @@ def test_every_record_carries_the_configured_metric(tmp_path: Path):
 # ---------- build step ----------
 
 
+def test_build_failure_only_retains_tail_of_long_diagnostic(tmp_path: Path):
+    script = _script(tmp_path, f"""
+        print("prefix" + "x" * {2 * OUTPUT_TAIL_BYTES} + "end of diagnostic")
+        raise SystemExit(4)
+    """)
+    bench = Benchmark(name="compiled", cmd="unused", build=format_cmd("{python} {script}", {"script": str(script)}))
+    reason = build_once(bench)
+    assert reason is not None
+    assert "prefix" not in reason
+    assert "exit 4" in reason and reason.endswith("end of diagnostic")
+
+
 @pytest.mark.parametrize("workers", ["1", "2"])
 def test_a_failing_build_fails_the_run(tmp_path: Path, workers: str):
     cfg = tmp_path / "bench.yaml"
@@ -286,6 +338,25 @@ def test_marker_is_found_however_much_is_printed_after_it(tmp_path: Path):
     assert result.status == "ok"
     assert result.reported_ms == 1.5
     assert len(result.stdout or "") <= OUTPUT_TAIL_BYTES
+
+
+def test_timing_scan_ignores_partial_lines_and_retains_last_valid_marker():
+    captured = BytesIO(
+        b"TEMPOBENCH_MS: 1\n" * 10000
+        + b"TEMPOBENCH_MS: 0\r\n"
+        + b"x" * (MAX_MARKER_LINE_BYTES + 1)
+        + b"TEMPOBENCH_MS: 2\n"
+        + b"TEMPOBENCH_MS: 1e9999\n"
+    )
+    assert _find_reported_ms(captured) == 0
+    captured.write(b"TEMPOBENCH_MS: .5")
+    assert _find_reported_ms(captured) == 0.5
+
+
+def test_late_exit_during_a_slow_memory_sample_is_still_a_timeout(monkeypatch):
+    monkeypatch.setattr(_MemorySampler, "sample", lambda self, now: time.sleep(0.3))
+    cmd = format_cmd('{python} -c "import time; time.sleep(0.1)"', {})
+    assert run_once(cmd, {}, None, timeout=0.05).status == "timeout"
 
 
 @posix_only

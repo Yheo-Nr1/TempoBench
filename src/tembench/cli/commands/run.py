@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import json
+import math
 import time
+from collections import Counter
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
@@ -15,8 +17,9 @@ from rich.progress import (
     TextColumn,
 )
 from rich.table import Table
+from rich.text import Text
 
-from ...runner import expand_grid, run_benchmarks
+from ...runner import TrialResult, run_benchmarks
 from ..app import app, console, fail, load_config_or_fail, print_artifact, print_heading
 
 #: Statuses that always indicate a broken setup or a crashing command.
@@ -26,13 +29,13 @@ _BROKEN_STATUSES = ("error", "failed")
 _TOLERATED_STATUSES = ("timeout", "skipped")
 
 
-def _failure_reason(record: dict) -> str:
+def _failure_reason(record: TrialResult) -> str:
     """Summarize why a trial did not succeed, preferring the command's own words."""
-    for stream in ("stderr", "stdout"):
-        text = str(record.get(stream) or "").strip()
+    for stream in (record.stderr, record.stdout):
+        text = (stream or "").strip()
         if text:
             return text.splitlines()[-1].strip()[:160]
-    rc = record.get("rc")
+    rc = record.rc
     return f"exit code {rc}" if rc is not None else "no output captured"
 
 
@@ -75,9 +78,8 @@ def run(
     cfg = load_config_or_fail(config, workers=workers or None)
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "runs.jsonl"
-    initial_size = results_path.stat().st_size if append and results_path.exists() else 0
 
-    points = len(expand_grid(cfg.grid))
+    points = math.prod(len(values) for values in cfg.grid.values())
     total_trials = len(cfg.benchmarks) * points * cfg.limits.repeats
     started = time.perf_counter()
     if not quiet:
@@ -94,54 +96,39 @@ def run(
             )
         console.print()
 
-    if not quiet:
-        progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console,
-        )
-        task_id = progress.add_task("Running benchmarks", total=total_trials)
-
-        def on_trial(bench_name, params, rep, total_reps, result):
-            label = f"[dim]{bench_name}[/dim] {params}"
-            progress.update(task_id, advance=1, description=label)
-
-        with progress:
-            run_benchmarks(
-                cfg,
-                results_path,
-                seed=seed,
-                retries=retries,
-                on_trial=on_trial,
-                append=append,
-            )
-    else:
-        run_benchmarks(cfg, results_path, seed=seed, retries=retries, append=append)
-
-    elapsed = time.perf_counter() - started
-    statuses: dict[str, int] = {}
-    reasons: dict[tuple[str, str], int] = {}
+    # Count the final records as they are written. Even on --append, only
+    # this invocation determines the exit status. Never reread captured logs.
+    statuses: Counter[str] = Counter()
+    reasons: Counter[tuple[str, str]] = Counter()
     measured_ms = 0.0
     retried = 0
-    with results_path.open(encoding="utf-8") as handle:
-        handle.seek(initial_size)
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            status = str(record.get("status", "unknown"))
-            statuses[status] = statuses.get(status, 0) + 1
-            if status in _BROKEN_STATUSES:
-                key = (status, _failure_reason(record))
-                reasons[key] = reasons.get(key, 0) + 1
-            if record.get("wall_ms") is not None:
-                measured_ms += float(record["wall_ms"])
-            if status == "ok" and int(record.get("attempts") or 1) > 1:
-                retried += 1
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        disable=quiet,
+    )
+    task_id = progress.add_task("Running benchmarks", total=total_trials)
 
+    def on_trial(bench_name, params, rep, total_reps, result: TrialResult) -> None:
+        nonlocal measured_ms, retried
+        statuses[result.status] += 1
+        if quiet:
+            return
+        if result.status in _BROKEN_STATUSES:
+            reasons[result.status, _failure_reason(result)] += 1
+        measured_ms += result.wall_ms or 0.0
+        if result.status == "ok" and result.attempts > 1:
+            retried += 1
+        label = f"[dim]{escape(bench_name)}[/dim] {escape(str(params))}"
+        progress.update(task_id, advance=1, description=label)
+
+    with progress:
+        run_benchmarks(cfg, results_path, seed=seed, retries=retries, on_trial=on_trial, append=append)
+
+    elapsed = time.perf_counter() - started
     broken = sum(statuses.get(s, 0) for s in _BROKEN_STATUSES)
     tolerated = sum(statuses.get(s, 0) for s in _TOLERATED_STATUSES)
 
@@ -179,7 +166,7 @@ def run(
             for (status, reason), count in sorted(
                 reasons.items(), key=lambda item: -item[1]
             ):
-                why.add_row(status, str(count), reason)
+                why.add_row(status, str(count), Text(reason))
             console.print(why)
 
         console.print()

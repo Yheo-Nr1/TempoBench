@@ -121,9 +121,12 @@ class ResultWriter:
         self._on_trial = on_trial
 
     def emit(self, bench: str, params: dict[str, object], results: list[TrialResult]) -> None:
-        for i, rec in enumerate(results):
-            # Flushed per record, so a sweep that is interrupted keeps its data.
-            self._handle.write(json.dumps(rec.to_dict()) + "\n")
-            self._handle.flush()
-            if self._on_trial:
-                self._on_trial(bench, params, i + 1, self._repeats, rec)
+        for rep, rec in enumerate(results, 1):
+            self.emit_one(bench, params, rep, rec)
+
+    def emit_one(self, bench: str, params: dict[str, object], rep: int, rec: TrialResult) -> None:
+        # Flushed per record, so a sweep that is interrupted keeps its data.
+        self._handle.write(json.dumps(rec.to_dict()) + "\n")
+        self._handle.flush()
+        if self._on_trial:
+            self._on_trial(bench, params, rep, self._repeats, rec)

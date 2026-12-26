@@ -76,6 +76,13 @@ def run_benchmarks(
     write_provenance(out_path.parent, seed=seed, workers=workers, append=append)
 
     with out_path.open("a" if append else "w", encoding="utf-8") as handle, _runner_off_cpu(cpu):
+        # A JSONL file may end directly after its last object. Keep that
+        # record and the first new one on separate lines, even for UTF-8.
+        if append and handle.tell():
+            with out_path.open("rb") as existing:
+                existing.seek(-1, os.SEEK_END)
+                if existing.read(1) != b"\n":
+                    handle.write("\n")
         writer = ResultWriter(handle, cfg.limits.repeats, on_trial)
         if workers == 1:
             _run_serial(cfg, writer, points, retries, cpu)

@@ -39,6 +39,8 @@ def test_parse_reported_ms_accepts_marker_variants(stdout: str, expected: float)
         "TEMPOBENCH_MS: abc\n",
         "TEMPOBENCH_MS: -1\n",
         "TEMPOBENCH_MS: nan\n",
+        "TEMPOBENCH_MS123\n",  # missing separator
+        pytest.param("TEMPOBENCH_MS" + " " * 30000 + "invalid\n", id="long-invalid-marker"),
         "tempobench_ms: 5\n",  # case-sensitive on purpose
         "prefix TEMPOBENCH_MS: 5\n",  # must be alone on its line
         "TEMPOBENCH_MS: 5 trailing\n",

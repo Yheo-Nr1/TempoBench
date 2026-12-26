@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from ..config import Config
-from .grid import _run_grid_point, error_records, skipped_record
+from .grid import _iter_grid_point, error_records, skipped_record
 from .process import build_once
 from .result import ResultWriter
 
@@ -54,9 +54,9 @@ def _run_serial(
         timed_out_by_series: dict[tuple, set] = {}
         for params in points:
             key_val = params.get(gk) if gk else None
-            timed_out_keys = timed_out_by_series.setdefault(_series_key(params, gk) if gk else (), set())
-            prunable = limits.prune_on_timeout and key_val is not None
-            if prunable and _should_prune_key(timed_out_keys, key_val):
+            prune = limits.prune_on_timeout and gk is not None and key_val is not None
+            series = _series_key(params, gk) if prune and gk else ()
+            if prune and _should_prune_key(timed_out_by_series.get(series, set()), key_val):
                 writer.emit(
                     bench.name,
                     params,
@@ -64,7 +64,7 @@ def _run_serial(
                 )
                 continue
 
-            results = _run_grid_point(
+            results = _iter_grid_point(
                 bench,
                 params,
                 limits.timeout_sec,
@@ -76,6 +76,7 @@ def _run_serial(
                 prune_on_timeout=limits.prune_on_timeout,
                 cpu=cpu,
             )
-            writer.emit(bench.name, params, results)
-            if prunable and any(rec.status == "timeout" for rec in results):
-                timed_out_keys.add(key_val)
+            for rep, rec in enumerate(results, 1):
+                writer.emit_one(bench.name, params, rep, rec)
+                if prune and rec.status == "timeout":
+                    timed_out_by_series.setdefault(series, set()).add(key_val)
