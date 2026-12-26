@@ -173,3 +173,23 @@ def test_fits_without_caveats_read_from_csv_show_no_nan(tmp_path: Path):
 
     page = generate_report(summary, fits_csv=fits_path)
     assert not re.search(r">\s*nan\s*<", page, re.IGNORECASE)
+
+
+def test_current_attempt_counts_do_not_inflate_total_trials(tmp_path: Path):
+    summary = _summary(tmp_path, [{"n": 1, "time_ms_median": 1.0}])
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text('{"status":"ok","attempts":3}\n{"status":"failed","attempts":2}\n')
+    cards = _cards(generate_report(summary, runs_jsonl=runs))
+    assert cards["Retried Attempts"] == "3"
+    assert cards["Total Trials"] == "2"
+    assert cards["Successful"] == cards["Failed"] == "1"
+
+
+def test_table_sort_keys_preserve_precision_and_escape_user_text(tmp_path: Path):
+    summary = _summary(tmp_path, [
+        {"impl": EVIL, "n": n, "time_ms_median": n + 0.0001} for n in range(1, 9)
+    ])
+    page = generate_report(summary)
+    assert 'data-value="1.0001">1.00</td>' in page
+    assert "Filter rows" in page and "aria-sort" in page
+    assert EVIL not in page

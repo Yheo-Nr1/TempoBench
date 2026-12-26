@@ -13,10 +13,12 @@ from ...reporting import generate_report
 from ...runner.provenance import PROVENANCE_FILENAME
 from ...summarize import infer_x_column, preferred_time_column
 from ..app import (
+    OFFLINE_OPTION,
     STRATEGY_OPTION,
     ComplexityStrategy,
     app,
     console,
+    fail,
     load_summary,
     output_option,
     print_artifact,
@@ -34,9 +36,9 @@ def report(
         dir_okay=False,
         help="Path to summary CSV",
     ),
-    runs: Optional[Path] = typer.Option(None, help="Path to raw JSONL runs (optional)"),
+    runs: Optional[Path] = typer.Option(None, exists=True, dir_okay=False, help="Path to raw JSONL runs (optional)"),
     fits: Optional[Path] = typer.Option(
-        None, help="Path to complexity fits CSV (optional; fitted when absent)"
+        None, exists=True, dir_okay=False, help="Use this fits CSV instead of fitting the current summary"
     ),
     chart: Optional[Path] = typer.Option(
         None,
@@ -45,6 +47,8 @@ def report(
     ),
     provenance: Optional[Path] = typer.Option(
         None,
+        exists=True,
+        dir_okay=False,
         help="Path to provenance.json describing the machine that ran the benchmark",
     ),
     x: Optional[str] = typer.Option(None, help="X axis parameter (default: inferred)"),
@@ -54,6 +58,7 @@ def report(
     output: Path = output_option("artifacts/report.html", "HTML report"),
     title: str = typer.Option("TempoBench Report", help="Report title"),
     complexity_strategy: ComplexityStrategy = STRATEGY_OPTION,
+    offline: bool = OFFLINE_OPTION,
 ):
     """Generate a comprehensive HTML report with charts, tables, and system info.
 
@@ -91,23 +96,23 @@ def report(
             runs = default_runs
             console.print(f"[dim]Auto-detected runs:[/dim] {runs}")
 
-    fitted: Path | pd.DataFrame | None = fits
-    if fits is None:
-        default_fits = summary.parent / "fits.csv"
-        if default_fits.exists():
-            fitted = default_fits
-            console.print(f"[dim]Auto-detected fits:[/dim] {default_fits}")
-        elif x is not None and (y := preferred_time_column(summary_df.columns)) is not None:
-            # Grouped exactly as `plot` groups, so both show the same fits.
-            fitted, _ = fit_runtime(
-                summary_df, x=x, y=y, color=color,
-                complexity_strategy=complexity_strategy.value,
+    # A neighbouring fits.csv can belong to a prior run, another --bench,
+    # metric or fit strategy. Only use exported fits on explicit request.
+    fitted: pd.DataFrame | None = None
+    if fits is not None:
+        fitted = load_summary(fits)
+        if not {"model", "formula"} <= set(fitted.columns):
+            raise fail("The --fits CSV must contain model and formula columns.")
+    elif x is not None and (y := preferred_time_column(summary_df.columns)) is not None:
+        fitted, _ = fit_runtime(
+            summary_df, x=x, y=y, color=color,
+            complexity_strategy=complexity_strategy.value,
+        )
+        if fitted.empty:
+            console.print(
+                "[yellow]Not enough input sizes to fit a complexity class[/yellow]"
+                " — the report will omit that section."
             )
-            if fitted.empty:
-                console.print(
-                    "[yellow]Not enough input sizes to fit a complexity class[/yellow]"
-                    " — the report will omit that section."
-                )
 
     if provenance is None:
         default_provenance = summary.parent / PROVENANCE_FILENAME
@@ -126,6 +131,7 @@ def report(
         fits_csv=fitted,
         title=title,
         output_path=output,
+        offline=offline,
         provenance_json=provenance,
         x=x,
         series=color,

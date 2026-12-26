@@ -588,3 +588,72 @@ def test_compare_says_how_many_were_slower_and_how_many_missing(tmp_path: Path):
     assert result.exit_code == 1
     output = " ".join(result.output.replace("│", " ").split())
     assert "1 slower than the baseline by more than 5% + 1 measured by the baseline but missing now" in output
+
+
+def test_damaged_records_are_reported_and_strict_preserves_existing_summary(tmp_path: Path):
+    runs = tmp_path / "runs.jsonl"
+    runs.write_bytes(
+        b'{"status":"ok","wall_ms":4}\n\n{"truncated"\nnull\n42\n\xff\n'
+        b'{"params":[]}\n{"params":{"n":[]}}\n{"status":"ok","wall_ms":6}\n'
+    )
+    out = tmp_path / "summary.csv"
+    out.write_text("previous")
+    args = ["summarize", "--runs", str(runs), "--out-csv", str(out)]
+    strict = runner.invoke(app, [*args, "--strict"])
+    assert strict.exit_code == 1
+    assert "6 malformed record(s), first at line 3" in strict.output
+    assert out.read_text() == "previous"
+    normal = runner.invoke(app, args)
+    assert normal.exit_code == 0, normal.output
+    assert "6 malformed record(s)" in normal.output
+    with out.open() as handle:
+        row = next(csv.DictReader(handle))
+    assert float(row["time_ms_median"]) == 5
+    assert int(row["ok"]) == 2
+
+
+def test_inspect_keeps_last_matching_record_and_displays_markup_literally(tmp_path: Path):
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text(
+        '{"status":"failed","stderr":"old message"}\n'
+        '{"status":"error","cmd":null,"wall_ms":"bad","stderr":"[/unmatched] new message"}\n'
+        '[]\n{"status":"ok","wall_ms":5}\n'
+    )
+    result = runner.invoke(app, ["inspect", "--runs", str(runs), "--status", "error", "-n", "1"])
+    assert result.exit_code == 0, result.output
+    assert "[/unmatched] new message" in result.output
+    assert "old message" not in result.output
+    assert "1 malformed record" in result.output
+
+
+def test_report_recomputes_fits_unless_explicitly_supplied(tmp_path: Path):
+    summary = tmp_path / "summary.csv"
+    summary.write_text("bench,n,time_ms_median\nb,10,1\nb,100,10\nb,1000,100\n")
+    fits = tmp_path / "fits.csv"
+    fits.write_text("bench,model,formula\nb,O(1),older fit\n")
+    out = tmp_path / "report.html"
+    args = ["report", "--summary", str(summary), "--output", str(out)]
+    assert runner.invoke(app, args).exit_code == 0
+    assert "older fit" not in out.read_text(encoding="utf-8")
+    assert runner.invoke(app, [*args, "--fits", str(fits)]).exit_code == 0
+    assert "older fit" in out.read_text(encoding="utf-8")
+
+
+def test_csv_parse_error_has_actionable_diagnostic(tmp_path: Path):
+    summary = tmp_path / "summary.csv"
+    summary.write_text('n,impl,time_ms_median\n1,"unclosed,10')
+    result = runner.invoke(app, ["plot", "--summary", str(summary)])
+    assert result.exit_code == 1
+    assert "Cannot read summary" in result.output
+
+
+def test_append_only_counts_this_invocation(tmp_path: Path):
+    cfg = tmp_path / "bench.yaml"
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text('{"status":"ok","wall_ms":5}')
+    cfg.write_text('benchmarks: [{name: b, cmd: "missing-command-xyz"}]\nlimits: {warmups: 0, repeats: 1}\n')
+    args = ["run", "--append", "--config", str(cfg), "--out-dir", str(tmp_path), "--quiet"]
+    assert runner.invoke(app, args).exit_code == 1
+    cfg.write_text('benchmarks: [{name: b, cmd: "{python} -V"}]\nlimits: {warmups: 0, repeats: 1}\n')
+    assert runner.invoke(app, args).exit_code == 0
+    assert len(runs.read_text().splitlines()) == 3

@@ -12,6 +12,7 @@ from ..app import (
     BENCH_OPTION,
     LOG_X_OPTION,
     LOG_Y_OPTION,
+    OFFLINE_OPTION,
     STRATEGY_OPTION,
     ComplexityStrategy,
     app,
@@ -35,7 +36,7 @@ def dashboard(
         help="Path to summary CSV",
     ),
     runs: Optional[Path] = typer.Option(
-        None, help="Path to raw JSONL runs (optional, for boxplots)"
+        None, exists=True, dir_okay=False, help="Path to raw JSONL runs (optional, for boxplots)"
     ),
     x: Optional[str] = typer.Option(None, help="X axis parameter (default: inferred)"),
     color: Optional[str] = typer.Option(
@@ -47,6 +48,7 @@ def dashboard(
     complexity_strategy: ComplexityStrategy = STRATEGY_OPTION,
     log_x: Optional[bool] = LOG_X_OPTION,
     log_y: Optional[bool] = LOG_Y_OPTION,
+    offline: bool = OFFLINE_OPTION,
 ):
     """Generate an interactive dashboard with multiple charts.
 
@@ -75,7 +77,7 @@ def dashboard(
         log_x=log_x,
         log_y=log_y,
     )
-    save_chart(charts, output, title=title, kind="Dashboard", meta=str(summary))
+    save_chart(charts, output, title=title, kind="Dashboard", meta=str(summary), offline=offline)
 
     console.print()
     print_artifact("Dashboard", output)

@@ -10,11 +10,14 @@ import pandas as pd
 import typer
 import yaml
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from ..config import Config, load_config
+from ..reporting.resources import offline_vega_bundle
 from ..runner.core import pinning_problem
-from ..summarize import grid_columns, infer_series_column, infer_x_column
+from ..summarize import grid_columns, infer_series_column, infer_x_column, read_summary_csv
 
 app = typer.Typer(
     help=(
@@ -50,6 +53,24 @@ LOG_Y_OPTION = typer.Option(
 )
 
 
+def _check_offline(value: bool) -> bool:
+    if value:
+        try:
+            offline_vega_bundle()
+        except (ImportError, ValueError, RuntimeError) as exc:
+            raise typer.BadParameter(
+                f"Cannot embed the chart renderer ({exc}). "
+                'Install the offline extra with pip install -e ".[offline]".'
+            ) from None
+    return value
+
+
+OFFLINE_OPTION = typer.Option(
+    False, "--offline", callback=_check_offline,
+    help="Embed the chart renderer in the HTML for offline viewing (requires the offline extra).",
+)
+
+
 def output_option(default: str, what: str) -> Any:
     """The output path option, spelled ``--output`` or ``--out-html`` everywhere."""
     return typer.Option(Path(default), "--output", "--out-html", help=f"Output path for the {what}")
@@ -63,7 +84,7 @@ def print_heading(heading: str, /, **details: object) -> None:
         table.add_column(style="dim", no_wrap=True)
         table.add_column(overflow="fold")
         for label, value in details.items():
-            table.add_row(label.replace("_", " ").title(), str(value))
+            table.add_row(label.replace("_", " ").title(), Text(str(value)))
         console.print(table)
     console.print()
 
@@ -75,18 +96,20 @@ def fail(message: str, *hints: str) -> typer.Exit:
     meant to run in CI, where a green exit code on a benchmark that never ran is
     worse than no benchmark at all.
     """
-    console.print(f"[red bold]✗ {message}[/red bold]")
+    console.print(f"[red bold]✗ {escape(message)}[/red bold]")
     for hint in hints:
-        console.print(f"  [dim]{hint}[/dim]")
+        console.print(f"  [dim]{escape(hint)}[/dim]")
     return typer.Exit(code=1)
 
 
 def load_summary(path: Path) -> pd.DataFrame:
     """Read a summary CSV, refusing to build an artifact out of nothing."""
     try:
-        df = pd.read_csv(path)
+        df = read_summary_csv(path)
     except pd.errors.EmptyDataError:
         df = pd.DataFrame()
+    except (OSError, ValueError) as exc:
+        raise fail(f"Cannot read summary {path}: {exc}") from None
     if df.empty:
         raise fail(
             f"{path} has no rows.",
@@ -170,9 +193,9 @@ def print_artifact(kind: str, path: Path) -> None:
     """Print a consistent success message for a generated artifact."""
     resolved = path.resolve()
     console.print(f"[green bold]\u2713 {kind} ready[/green bold]")
-    console.print(f"  [dim]Path[/dim]  [bold]{resolved}[/bold]")
+    console.print(f"  [dim]Path[/dim]  [bold]{escape(str(resolved))}[/bold]")
     if path.suffix.lower() == ".html":
-        console.print(f"  [dim]Open[/dim]  file://{resolved}")
+        console.print(f"  [dim]Open[/dim]  {escape(resolved.as_uri())}")
 
 
 def load_config_or_fail(path: Path, workers: int | None = None) -> Config:

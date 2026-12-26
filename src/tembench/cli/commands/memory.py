@@ -13,6 +13,7 @@ from ..app import (
     BENCH_OPTION,
     LOG_X_OPTION,
     LOG_Y_OPTION,
+    OFFLINE_OPTION,
     app,
     fail,
     load_summary,
@@ -41,6 +42,7 @@ def memory(
     output: Path = output_option("artifacts/memory.html", "memory chart"),
     log_x: Optional[bool] = LOG_X_OPTION,
     log_y: Optional[bool] = LOG_Y_OPTION,
+    offline: bool = OFFLINE_OPTION,
 ):
     """Generate a memory usage chart from summary data."""
     df = select_bench(load_summary(summary), bench)
@@ -55,5 +57,5 @@ def memory(
     print_heading("Memory Chart", summary=summary)
     print_axes(x, color, explicit_axes)
     chart = plot_memory(df, x=x, color=color, log_x=log_x, log_y=log_y)
-    save_chart(chart, output, title=f"Memory: {bench}" if bench else "Memory", meta=str(summary))
+    save_chart(chart, output, title=f"Memory: {bench}" if bench else "Memory", meta=str(summary), offline=offline)
     print_artifact("Memory chart", output)
