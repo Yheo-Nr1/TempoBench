@@ -529,7 +529,7 @@ def test_report_rejects_an_invalid_explicit_provenance_file(tmp_path: Path, cont
 
     assert result.exit_code == 1, result.output
     assert "Cannot read provenance file" in result.output
-    assert provenance.name in result.output
+    assert provenance.name in result.output.replace("\n", "")
     assert not output.exists()
 
 
